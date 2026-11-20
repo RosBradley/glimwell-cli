@@ -746,7 +746,8 @@ _mole_complete_lsof_mode() {
     fi
     # glimwell: the app's JSON runs never use sudo, so a session a terminal
     # left cached is not adopted either.
-    if [[ "${GLIMWELL_UNINSTALL_JSON:-0}" == "1" || "${GLIMWELL_CLEAN_JSON:-0}" == "1" ]]; then
+    if [[ "${GLIMWELL_UNINSTALL_JSON:-0}" == "1" || "${GLIMWELL_CLEAN_JSON:-0}" == "1" ||
+        "${GLIMWELL_SLIM_JSON:-0}" == "1" ]]; then
         _MOLE_COMPLETE_LSOF_MODE="unknown"
         return 2
     fi
@@ -1230,6 +1231,17 @@ validate_path_for_deletion() {
             glimwell_uninstall_refuses_path "$path"; then
             _MOLE_VALIDATION_REASON="not selected"
             debug_log "Path validation: not selected for this uninstall: $path"
+            return 1
+        fi
+    fi
+
+    # glimwell: a `slim --json` run moves only the app being slimmed
+    # (lib/glimwell/slim_json.sh).
+    if [[ "${GLIMWELL_SLIM_JSON:-0}" == "1" && "${MOLE_CURRENT_COMMAND:-}" == "slim" ]]; then
+        if ! declare -F glimwell_slim_refuses_path > /dev/null 2>&1 ||
+            glimwell_slim_refuses_path "$path"; then
+            _MOLE_VALIDATION_REASON="not selected"
+            debug_log "Path validation: not the app being slimmed: $path"
             return 1
         fi
     fi
@@ -2906,10 +2918,11 @@ _mole_move_to_trash() {
         return 1
     fi
 
-    # glimwell: `uninstall --json` moves straight into the user's Trash. The
-    # Finder fallback can show Finder's own password dialog, and the app's runs
-    # never ask for one; nor does a JSON run move anything with sudo.
-    if [[ "${GLIMWELL_UNINSTALL_JSON:-0}" == "1" ]]; then
+    # glimwell: `uninstall --json` and `slim --json` move straight into the
+    # user's Trash. The Finder fallback can show Finder's own password dialog,
+    # and the app's runs never ask for one; nor does a JSON run move anything
+    # with sudo.
+    if [[ "${GLIMWELL_UNINSTALL_JSON:-0}" == "1" || "${GLIMWELL_SLIM_JSON:-0}" == "1" ]]; then
         [[ "$needs_sudo" != "true" ]] || return 1
         _mole_move_path_to_user_trash "$path" false \
             "$expected_parent" "$expected_parent_id" "$expected_target_id" \

@@ -26,11 +26,23 @@ source "$SCRIPT_DIR/../lib/ui/menu_paginated.sh"
 
 # The selection menu manages its own alternate screen.
 cleanup() {
+    local exit_code=$?
+    # glimwell: `slim --json` always ends with a summary line.
+    glimwell_slim_json_on_exit "$exit_code"
     show_cursor
     cleanup_temp_files
 }
 trap cleanup EXIT
-trap 'trap - EXIT; cleanup; exit 130' INT TERM
+
+slim_signal_traps() {
+    # glimwell: the app's run cancels between apps instead (lib/glimwell/slim_json.sh).
+    if glimwell_slim_json_active; then
+        glimwell_slim_json_traps
+        return 0
+    fi
+    trap 'trap - EXIT; cleanup; exit 130' INT TERM
+}
+slim_signal_traps
 
 readonly SLIM_EXIT_UNSUPPORTED=4
 # Signature and Gatekeeper checks read every file of a large app.
@@ -421,18 +433,23 @@ collect_slim_candidates() {
             done
         done
     done < <(slim_app_roots)
+    # glimwell: `slim --json --only` examines only the listed apps.
+    glimwell_slim_json_filter
 
     local -a unsorted=()
     for app in "${apps[@]+"${apps[@]}"}"; do
+        glimwell_slim_json_progress "$app" "${#apps[@]}" # glimwell
         local reason
         reason=$(slim_skip_reason "$app" false)
         if [[ -n "$reason" ]]; then
             debug_log "slim: skipping $app ($reason)"
+            glimwell_slim_json_skip "$app" "$reason" # glimwell
             continue
         fi
         local team
         if ! team=$(slim_signing_team "$app"); then
             debug_log "slim: skipping $app (not signed with a Developer ID)"
+            glimwell_slim_json_skip "$app" "not signed with a Developer ID" # glimwell
             continue
         fi
         local plan_file bytes
@@ -440,6 +457,7 @@ collect_slim_candidates() {
         bytes=$(slim_plan_app "$app" "$plan_file") || bytes=0
         if [[ ! "$bytes" =~ ^[0-9]+$ || "$bytes" -eq 0 ]]; then
             debug_log "slim: skipping $app (no Intel code)"
+            glimwell_slim_json_skip "$app" "no Intel code" # glimwell
             continue
         fi
         local identity
@@ -466,6 +484,7 @@ collect_slim_candidates() {
         if [[ $gk -eq 3 ]]; then
             app="${unsorted[i]#*$'\t'}"
             debug_log "slim: skipping ${app%%$'\t'*} (Gatekeeper rejects the original)"
+            glimwell_slim_json_skip "${app%%$'\t'*}" "Gatekeeper rejects the original" # glimwell
             continue
         fi
         accepted+=("${unsorted[i]}")
@@ -628,6 +647,7 @@ slim_one_app() {
         return 0
     }
     local copy="$stage/${app##*/}"
+    glimwell_slim_json_stage copy # glimwell
     if ! ditto --clone "$app" "$copy" 2> /dev/null; then
         slim_discard_stage "$stage"
         record_slim_failure "$app" "copy failed"
@@ -648,6 +668,7 @@ slim_one_app() {
     fi
 
     local rel _bytes
+    glimwell_slim_json_stage thin # glimwell
     while IFS=$'\t' read -r rel _bytes; do
         if ! slim_thin_file "$copy/$rel"; then
             slim_discard_stage "$stage"
@@ -656,6 +677,7 @@ slim_one_app() {
         fi
     done < "$plan_file"
 
+    glimwell_slim_json_stage verify # glimwell
     if ! reason=$(slim_verify_copy "$copy" "$team" "$plan_file"); then
         slim_discard_stage "$stage"
         record_slim_failure "$app" "$reason"
@@ -685,9 +707,11 @@ slim_one_app() {
     # From here until the copy is in place an interrupt would leave neither
     # app in /Applications: the cleanup trap deletes the work folder, copy
     # included. Hold INT and TERM over the swap and act on them after it.
+    glimwell_slim_json_stage swap # glimwell
     local swap_signal=""
     trap 'swap_signal=INT' INT
     trap 'swap_signal=TERM' TERM
+    glimwell_slim_json_hold_signals # glimwell
     local delete_rc=0
     MOLE_DELETE_MODE=trash mole_delete "$app" false "$planned_identity" || delete_rc=$?
     local swap_failed=""
@@ -696,7 +720,7 @@ slim_one_app() {
     elif ! mv "$copy" "$app" 2> /dev/null; then
         swap_failed="original is in the Trash, drag it back to ${app%/*}"
     fi
-    trap 'trap - EXIT; cleanup; exit 130' INT TERM
+    slim_signal_traps
     if [[ -n "$swap_failed" ]]; then
         [[ "$swap_failed" == "could not move"* ]] && slim_discard_stage "$stage"
         record_slim_failure "$app" "$swap_failed"
@@ -844,6 +868,29 @@ slim_preflight() {
 }
 
 main() {
+    # glimwell: --json, --list and --only FILE are the Glimwell app's interface
+    # (lib/glimwell/slim_json.sh). Take them out before the usual parse.
+    local _gw_json=0 _gw_list=0 _gw_only="" _gw_only_set=0
+    local -a _gw_rest=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --json) _gw_json=1 ;;
+            --list) _gw_list=1 ;;
+            --only)
+                _gw_only_set=1
+                _gw_only="${2-}"
+                [[ $# -lt 2 ]] || shift
+                ;;
+            --only=*)
+                _gw_only_set=1
+                _gw_only="${1#--only=}"
+                ;;
+            *) _gw_rest+=("$1") ;;
+        esac
+        shift
+    done
+    set -- "${_gw_rest[@]+"${_gw_rest[@]}"}"
+
     local arg
     for arg in "$@"; do
         case "$arg" in
@@ -860,6 +907,11 @@ main() {
                 ;;
         esac
     done
+
+    if [[ $_gw_json -eq 1 || $_gw_list -eq 1 || $_gw_only_set -eq 1 ]]; then
+        glimwell_slim_json_main "$_gw_json" "$_gw_list" "$_gw_only_set" "$_gw_only"
+        return $?
+    fi
 
     local rc=0
     slim_preflight || rc=$?
