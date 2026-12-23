@@ -2,7 +2,11 @@
 # System-Level Cleanup Module (requires sudo).
 set -euo pipefail
 
-_mole_system_module_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_mole_system_module_dir="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 # shellcheck disable=SC1090
 source "$_mole_system_module_dir/snapshots.sh"
 
@@ -104,15 +108,14 @@ show_large_active_powerlog_notice() {
     echo -e "  ${YELLOW}${ICON_WARNING}${NC} Power telemetry database · ${GREEN}${size_human}${NC} · ${GRAY}active, kept · $(format_path_link "$MOLE_ACTIVE_POWERLOG_DB_PATH")${NC}"
 }
 
+# One slow item is not something the user can act on, so it stays out of the
+# output and in the debug log.
 report_system_cleanup_incomplete() {
     local label="$1"
     local status="${2:-1}"
 
     if mole_rc_timeout "$status"; then
-        echo -e "  ${YELLOW}${ICON_WARNING}${NC} ${label} · ${GRAY}timed out, cleanup may be partial${NC}"
-        if declare -F note_activity > /dev/null 2>&1; then
-            note_activity
-        fi
+        debug_log "$label timed out, cleanup may be partial"
     else
         debug_log "$label cleanup incomplete (status $status)"
     fi
@@ -264,6 +267,19 @@ macos_installer_candidate_still_eligible() {
 }
 
 # System caches, logs, and temp files.
+# Darwin's temp tree is root/prefix/user/T. At depth three the other
+# directories contain caches and per-user state unrelated to idleassetsd.
+_materialize_idleassetsd_temp_dirs() {
+    local output="$1" timeout="$2" root="${3:-/private/var/folders}"
+    # idleassetsd runs as root, and macOS keeps every system account under zz.
+    # A login user's own T can hold hundreds of thousands of entries, enough to
+    # use up the whole time limit. Below zz, only a T subtree may continue.
+    _mole_materialize_bounded_sudo_find "$output" "$timeout" "$root" -maxdepth 5 \
+        \( -path "$root/*" ! -path "$root/zz" ! -path "$root/zz/*" \) -prune -o \
+        \( -path "$root/*/*/*" ! -path "$root/*/*/T" ! -path "$root/*/*/T/*" \) -prune -o \
+        -type d -name "com.apple.idleassetsd" -path "$root/*/*/T/*" -print0 -prune
+}
+
 clean_deep_system() {
     stop_section_spinner
     # Keep the section bounded as a whole as well as at each inner scan. A
@@ -271,6 +287,7 @@ clean_deep_system() {
     # stop once the two-minute section budget is exhausted.
     local system_cleanup_deadline=$((SECONDS + 120))
     local cache_cleaned=0
+    local cache_removed=0 cache_removed_kb=0
     local cache_status=0
     start_section_spinner "Cleaning system caches..."
     local -a cache_extra_patterns=("*.tmp")
@@ -286,6 +303,8 @@ clean_deep_system() {
     fi
     if [[ $cache_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
         cache_cleaned=1
+        cache_removed=$((cache_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+        cache_removed_kb=$((cache_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
     elif [[ $cache_rc -ne 0 ]]; then
         cache_status=$cache_rc
     fi
@@ -301,6 +320,8 @@ clean_deep_system() {
             return "$cache_rc"
         elif [[ $cache_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
             cache_cleaned=1
+            cache_removed=$((cache_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+            cache_removed_kb=$((cache_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
         elif [[ $cache_rc -ne 0 && $cache_status -eq 0 ]]; then
             cache_status=$cache_rc
         fi
@@ -311,6 +332,7 @@ clean_deep_system() {
     fi
     if [[ $cache_cleaned -eq 1 ]]; then
         log_success "System caches"
+        mole_add_cleaned_row "$cache_removed" "$cache_removed_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -328,12 +350,14 @@ clean_deep_system() {
         return "$crash_rc"
     fi
     local crash_cleaned=${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0}
+    local crash_cleaned_kb=${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}
     stop_section_spinner
     if [[ $crash_rc -ne 0 ]]; then
         report_system_cleanup_incomplete "System crash reports" "$crash_rc"
     fi
     if [[ $crash_rc -eq 0 && $crash_cleaned -gt 0 ]]; then
         log_success "System crash reports"
+        mole_add_cleaned_row "$crash_cleaned" "$crash_cleaned_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -341,6 +365,7 @@ clean_deep_system() {
     fi
     start_section_spinner "Cleaning system logs..."
     local system_logs_cleaned=0
+    local system_logs_removed=0 system_logs_removed_kb=0
     local system_logs_status=0
     local system_log_rc=0
     safe_sudo_find_delete "/private/var/log" "*.log" "$MOLE_LOG_AGE_DAYS" \
@@ -351,6 +376,8 @@ clean_deep_system() {
     fi
     if [[ $system_log_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
         system_logs_cleaned=1
+        system_logs_removed=$MOLE_SAFE_SUDO_FIND_DELETE_COUNT
+        system_logs_removed_kb=${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}
     elif [[ $system_log_rc -ne 0 ]]; then
         system_logs_status=$system_log_rc
     fi
@@ -360,6 +387,7 @@ clean_deep_system() {
     fi
     if [[ $system_logs_cleaned -eq 1 ]]; then
         log_success "System logs"
+        mole_add_cleaned_row "$system_logs_removed" "$system_logs_removed_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -371,6 +399,7 @@ clean_deep_system() {
         "/Library/Logs/CreativeCloud"
     )
     local third_party_logs_cleaned=0
+    local third_party_logs_removed=0 third_party_logs_removed_kb=0
     local third_party_logs_status=0
     local third_party_log_dir=""
     for third_party_log_dir in "${third_party_log_dirs[@]}"; do
@@ -387,6 +416,8 @@ clean_deep_system() {
         fi
         if [[ $third_party_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
             third_party_logs_cleaned=1
+            third_party_logs_removed=$((third_party_logs_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+            third_party_logs_removed_kb=$((third_party_logs_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
         elif [[ $third_party_rc -ne 0 && $third_party_logs_status -eq 0 ]]; then
             third_party_logs_status=$third_party_rc
         fi
@@ -406,6 +437,8 @@ clean_deep_system() {
         fi
         if [[ $adobegc_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
             third_party_logs_cleaned=1
+            third_party_logs_removed=$((third_party_logs_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+            third_party_logs_removed_kb=$((third_party_logs_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
         elif [[ $adobegc_rc -ne 0 && $third_party_logs_status -eq 0 ]]; then
             third_party_logs_status=$adobegc_rc
         fi
@@ -416,6 +449,7 @@ clean_deep_system() {
     fi
     if [[ $third_party_logs_cleaned -eq 1 ]]; then
         log_success "Third-party system logs"
+        mole_add_cleaned_row "$third_party_logs_removed" "$third_party_logs_removed_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -544,6 +578,7 @@ clean_deep_system() {
             if [[ $installer_remove_rc -eq 0 ]]; then
                 log_success "$app_name, $size_human"
                 installer_cleaned=$((installer_cleaned + 1))
+                mole_add_cleaned_row 1 "$size_kb"
             fi
         fi
     done
@@ -719,13 +754,16 @@ clean_deep_system() {
     # scan: macOS buries the bytes in the opaque "System Data" bucket, and a
     # stuck (re)download can leave hundreds of GB of ~1GB CFNetworkDownload_*.tmp
     # files behind (#1253). Scope the removal to the idleassetsd temp dir and to
-    # that exact aborted-download name, older than the temp-file retention
-    # window, so an in-progress download (recent mtime) is never touched. macOS
+    # that exact aborted-download name, untouched for an hour, so an in-progress
+    # download (recent mtime) is never touched. A day-based window never fired:
+    # macOS empties the temp dir at every restart and a jetsam kill loop writes
+    # a fresh ~1GB file every few minutes, so no file lives a week (#1994). macOS
     # re-fetches assets on demand, so the removal is non-destructive. The locator
     # needs sudo because the whole tree is root-owned; safe_sudo_find_delete then
     # re-applies the shared protection and whitelist gates per file.
     start_section_spinner "Scanning stale wallpaper downloads..."
     local idle_tmp_cleaned=0
+    local idle_tmp_removed=0 idle_tmp_removed_kb=0
     local idle_tmp_status=0
     local idle_tmp_dir=""
     local idle_scan_file=""
@@ -733,9 +771,7 @@ clean_deep_system() {
         local idle_scan_timeout=""
         idle_scan_timeout=$(_mole_timeout_with_deadline 8 "$system_cleanup_deadline") || idle_tmp_status=$?
         if [[ $idle_tmp_status -eq 0 ]]; then
-            _mole_materialize_bounded_sudo_find "$idle_scan_file" "$idle_scan_timeout" \
-                /private/var/folders -maxdepth 5 -type d -name "com.apple.idleassetsd" \
-                -path "*/T/*" -print0 || idle_tmp_status=$?
+            _materialize_idleassetsd_temp_dirs "$idle_scan_file" "$idle_scan_timeout" || idle_tmp_status=$?
         fi
         if [[ $idle_tmp_status -eq 0 ]]; then
             while IFS= read -r -d '' idle_tmp_dir; do
@@ -745,13 +781,15 @@ clean_deep_system() {
                 fi
                 local idle_tmp_rc=0
                 safe_sudo_find_delete "$idle_tmp_dir" "CFNetworkDownload_*.tmp" \
-                    "$MOLE_TEMP_FILE_AGE_DAYS" "f" "5" "$system_cleanup_deadline" || idle_tmp_rc=$?
+                    "60m" "f" "5" "$system_cleanup_deadline" || idle_tmp_rc=$?
                 if [[ $idle_tmp_rc -ge 128 ]]; then
                     idle_tmp_status=$idle_tmp_rc
                     break
                 fi
                 if [[ $idle_tmp_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
                     idle_tmp_cleaned=$((idle_tmp_cleaned + 1))
+                    idle_tmp_removed=$((idle_tmp_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+                    idle_tmp_removed_kb=$((idle_tmp_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
                 elif [[ $idle_tmp_rc -ne 0 && $idle_tmp_status -eq 0 ]]; then
                     idle_tmp_status=$idle_tmp_rc
                 fi
@@ -770,6 +808,7 @@ clean_deep_system() {
     fi
     if [[ $idle_tmp_cleaned -gt 0 ]]; then
         log_success "Stale wallpaper downloads"
+        mole_add_cleaned_row "$idle_tmp_removed" "$idle_tmp_removed_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -779,6 +818,7 @@ clean_deep_system() {
     local diag_base="/private/var/db/diagnostics"
     start_section_spinner "Cleaning system diagnostic logs..."
     local diag_cleaned=0
+    local diag_removed=0 diag_removed_kb=0
     local diag_status=0
     local diag_rc=0
     safe_sudo_find_delete "$diag_base" "*" "$MOLE_LOG_AGE_DAYS" "f" "5" \
@@ -789,6 +829,8 @@ clean_deep_system() {
     fi
     if [[ $diag_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
         diag_cleaned=1
+        diag_removed=$((diag_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+        diag_removed_kb=$((diag_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
     elif [[ $diag_rc -ne 0 ]]; then
         diag_status=$diag_rc
     fi
@@ -806,6 +848,8 @@ clean_deep_system() {
         fi
         if [[ $diag_rc -eq 0 && ${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0} -gt 0 ]]; then
             diag_cleaned=1
+            diag_removed=$((diag_removed + MOLE_SAFE_SUDO_FIND_DELETE_COUNT))
+            diag_removed_kb=$((diag_removed_kb + ${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}))
         elif [[ $diag_rc -ne 0 && $diag_status -eq 0 ]]; then
             diag_status=$diag_rc
         fi
@@ -816,6 +860,7 @@ clean_deep_system() {
     fi
     if [[ $diag_cleaned -eq 1 ]]; then
         log_success "System diagnostic logs"
+        mole_add_cleaned_row "$diag_removed" "$diag_removed_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -831,12 +876,14 @@ clean_deep_system() {
         return "$power_rc"
     fi
     local power_cleaned=${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0}
+    local power_cleaned_kb=${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}
     stop_section_spinner
     if [[ $power_rc -ne 0 ]]; then
         report_system_cleanup_incomplete "Power logs" "$power_rc"
     fi
     if [[ $power_rc -eq 0 && $power_cleaned -gt 0 ]]; then
         log_success "Power logs"
+        mole_add_cleaned_row "$power_cleaned" "$power_cleaned_kb"
     fi
     if system_cleanup_budget_reached "$system_cleanup_deadline"; then
         report_system_cleanup_budget_reached
@@ -891,6 +938,7 @@ clean_deep_system() {
         return "$mem_rc"
     fi
     local mem_removed_count=${MOLE_SAFE_SUDO_FIND_DELETE_COUNT:-0}
+    local mem_removed_kb=${MOLE_SAFE_SUDO_FIND_DELETE_KB:-0}
     if [[ $mem_rc -eq 0 && $mem_removed_count -gt 0 ]]; then
         if [[ "${DRY_RUN:-}" != "true" ]]; then
             mem_cleaned=1
@@ -915,6 +963,7 @@ clean_deep_system() {
     stop_section_spinner
     if [[ $mem_cleaned -eq 1 ]]; then
         log_success "Memory exception reports"
+        mole_add_cleaned_row "$mem_removed_count" "$mem_removed_kb"
     fi
     return 0
 }
@@ -973,6 +1022,30 @@ time_machine_candidate_still_eligible() {
     [[ "$current_identity" == "$expected_identity" ]]
 }
 
+# Print the file system type the mount table lists for the volume mounted at
+# $1, or "unknown" when the table cannot be read or has no entry for it. BSD
+# df takes -T as a list of types to select, and its type column needs -Y,
+# which macOS 12 and 13 do not have, so the mount table is the source every
+# supported release has. The options are the last parenthesized group, as in
+# mole_network_volume_mounted, so a volume name that looks like options cannot
+# answer for another volume. Timeouts and signals return their status.
+time_machine_volume_fs_type() {
+    local volume="$1" table="" rc=0 line="" options="" fs_type="unknown"
+    table=$(_mole_mount_table) || rc=$?
+    if mole_rc_timeout_or_signal "$rc"; then
+        return "$rc"
+    fi
+    if [[ $rc -eq 0 ]]; then
+        while IFS= read -r line; do
+            [[ "$line" == *" ("*")" ]] || continue
+            [[ "${line% (*}" == *" on $volume" ]] || continue
+            options="${line##* (}"
+            fs_type="${options%%[,)]*}"
+        done <<< "$table"
+    fi
+    printf '%s\n' "${fs_type:-unknown}"
+}
+
 # Incomplete Time Machine backups.
 clean_time_machine_failed_backups() {
     local tm_cleaned=0
@@ -981,7 +1054,7 @@ clean_time_machine_failed_backups() {
         return 0
     fi
     # Fast pre-check: skip entirely if Time Machine is not configured (no tmutil needed)
-    if ! defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null | grep -qE '^[01]$'; then
+    if ! grep -qE '^[01]$' < <(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null); then
         debug_log "Time Machine: no incomplete backups found"
         return 0
     fi
@@ -1077,10 +1150,9 @@ clean_time_machine_failed_backups() {
             tm_scan_timed_out=true
             break
         fi
-        local fs_type="unknown"
-        local fs_probe=""
+        local fs_type=""
         local fs_probe_rc=0
-        fs_probe=$(run_with_timeout 1 /bin/df -T "$volume" 2> /dev/null) || fs_probe_rc=$? # 1s: volume FS-type probe, see lib/core/timeouts.sh
+        fs_type=$(time_machine_volume_fs_type "$volume") || fs_probe_rc=$?
         if [[ $fs_probe_rc -ge 128 ]]; then
             tm_interrupt_rc=$fs_probe_rc
             break
@@ -1088,8 +1160,6 @@ clean_time_machine_failed_backups() {
             tm_scan_incomplete=true
             tm_scan_timed_out=true
             break
-        elif [[ $fs_probe_rc -eq 0 ]]; then
-            fs_type=$(printf '%s\n' "$fs_probe" | tail -1 | awk '{print $2}')
         fi
         case "$fs_type" in
             nfs | smbfs | afpfs | cifs | webdav | unknown) continue ;;
@@ -1453,7 +1523,7 @@ clean_local_snapshots() {
     # The Time Machine row needs Time Machine configured and idle; snapshots
     # from other backup apps are listed either way (#1916).
     local include_tm=false
-    if defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null | grep -qE '^[01]$'; then
+    if grep -qE '^[01]$' < <(defaults read /Library/Preferences/com.apple.TimeMachine AutoBackup 2> /dev/null); then
         start_section_spinner "Checking Time Machine status..."
         local rc_running=0
         tm_is_running || rc_running=$?

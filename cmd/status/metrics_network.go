@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	stdnet "net"
 	"net/url"
 	"os"
 	"runtime"
@@ -14,11 +15,17 @@ import (
 	"github.com/shirou/gopsutil/v4/net"
 )
 
+type networkSample struct {
+	net.IOCountersStat
+	at time.Time
+}
+
 var ioCountersFunc = net.IOCounters
 
 const (
 	minNetworkSampleInterval = 100 * time.Millisecond
 	networkIPCacheTTL        = 10 * time.Second
+	networkSampleTTL         = time.Minute
 )
 
 var noiseInterfacePrefixes = [...]string{"lo", "awdl", "utun", "llw", "bridge", "gif", "stf", "xhc", "anpi", "ap"}
@@ -39,7 +46,7 @@ func (c *Collector) primeNetworkCounters(now time.Time) {
 	}
 	c.lastNetAt = now
 	for _, s := range stats {
-		c.prevNet[s.Name] = s
+		c.prevNet[s.Name] = networkSample{IOCountersStat: s, at: now}
 	}
 }
 
@@ -51,7 +58,7 @@ func (c *Collector) collectNetworkFull(now time.Time) []NetworkStatus {
 
 func (c *Collector) collectNetwork(now time.Time) []NetworkStatus {
 	if c.prevNet == nil {
-		c.prevNet = make(map[string]net.IOCountersStat)
+		c.prevNet = make(map[string]networkSample)
 	}
 	if c.rxHistoryBuf == nil {
 		c.rxHistoryBuf = NewRingBuffer(NetworkHistorySize)
@@ -76,13 +83,8 @@ func (c *Collector) collectNetwork(now time.Time) []NetworkStatus {
 	if c.lastNetAt.IsZero() {
 		c.lastNetAt = now
 		for _, s := range stats {
-			c.prevNet[s.Name] = s
+			c.prevNet[s.Name] = networkSample{IOCountersStat: s, at: now}
 		}
-	}
-
-	elapsed := now.Sub(c.lastNetAt).Seconds()
-	if elapsed < minNetworkSampleInterval.Seconds() {
-		elapsed = minNetworkSampleInterval.Seconds()
 	}
 
 	var result []NetworkStatus
@@ -91,9 +93,12 @@ func (c *Collector) collectNetwork(now time.Time) []NetworkStatus {
 			continue
 		}
 		prev, ok := c.prevNet[cur.Name]
-		if !ok {
+		// The TTL bounds gaps for missing interfaces. Consecutive polls can
+		// be more than a minute apart with --watch --interval 1m or longer.
+		if !ok || (!prev.at.Equal(c.lastNetAt) && now.Sub(prev.at) > networkSampleTTL) {
 			continue
 		}
+		elapsed := max(now.Sub(prev.at), minNetworkSampleInterval).Seconds()
 		rx := float64(counterDelta(cur.BytesRecv, prev.BytesRecv)) / 1024.0 / 1024.0 / elapsed
 		tx := float64(counterDelta(cur.BytesSent, prev.BytesSent)) / 1024.0 / 1024.0 / elapsed
 		result = append(result, NetworkStatus{
@@ -106,9 +111,16 @@ func (c *Collector) collectNetwork(now time.Time) []NetworkStatus {
 		})
 	}
 
+	// A successful poll may omit one interface. Keep its counter and time
+	// together across short gaps, without retaining departed interfaces forever.
 	c.lastNetAt = now
+	for name, previous := range c.prevNet {
+		if now.Sub(previous.at) > networkSampleTTL {
+			delete(c.prevNet, name)
+		}
+	}
 	for _, s := range stats {
-		c.prevNet[s.Name] = s
+		c.prevNet[s.Name] = networkSample{IOCountersStat: s, at: now}
 	}
 
 	sort.Slice(result, func(i, j int) bool {
@@ -262,7 +274,11 @@ func collectProxyFromEnv(getenv func(string) string) ProxyStatus {
 
 		host := parseProxyHost(val)
 		if host == "" {
-			host = val
+			if strings.Contains(val, "@") {
+				host = "Proxy"
+			} else {
+				host = val
+			}
 		}
 		return ProxyStatus{Enabled: true, Type: proxyType, Host: host}
 	}
@@ -369,19 +385,38 @@ func parseProxyHost(raw string) string {
 		return ""
 	}
 
+	// An unescaped /, ? or # in the password ends the authority early, so the
+	// text before it is userinfo that would read as the host. Name no host then.
+	rest := raw
+	if _, after, ok := strings.Cut(rest, "://"); ok {
+		rest = after
+	}
+	if idx := strings.IndexAny(rest, "/?#"); idx != -1 && strings.Contains(rest[idx:], "@") {
+		return ""
+	}
+
 	target := raw
 	if !strings.Contains(target, "://") {
 		target = "http://" + target
 	}
 	parsed, err := url.Parse(target)
-	if err != nil {
-		return ""
+	if err == nil && parsed.Host != "" {
+		return strings.TrimPrefix(parsed.Host, "@")
 	}
-	host := parsed.Host
-	if host == "" {
-		return ""
+
+	// Fall back without userinfo when unescaped password characters (such as %,
+	// @, or [) prevent url.Parse from parsing the authority.
+	authority := raw
+	if idx := strings.Index(authority, "://"); idx != -1 {
+		authority = authority[idx+3:]
 	}
-	return strings.TrimPrefix(host, "@")
+	if idx := strings.IndexAny(authority, "/?#"); idx != -1 {
+		authority = authority[:idx]
+	}
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		authority = authority[at+1:]
+	}
+	return strings.TrimSpace(authority)
 }
 
 func joinHostPort(host, port string) string {
@@ -396,5 +431,5 @@ func joinHostPort(host, port string) string {
 	if _, err := strconv.Atoi(port); err != nil {
 		return host
 	}
-	return host + ":" + port
+	return stdnet.JoinHostPort(strings.Trim(host, "[]"), port)
 }

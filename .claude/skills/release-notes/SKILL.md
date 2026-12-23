@@ -14,7 +14,7 @@ This skill drives the curated-notes step that runs **after** `release.yml` has f
 Before drafting, confirm:
 
 1. **Version**. Capital `V`, e.g. `V1.38.0`. Lowercase `v` does not trigger the workflow and may indicate a botched tag.
-2. **CodeName**. Every macOS and Windows release title, including prereleases, needs a short codename after its tag. Include a proposed name in the review draft when none was provided; use the approved name when publishing. Append an emoji only when the maintainer requests one.
+2. **CodeName**. Every release title on all three CLIs, including prereleases, needs a short codename after its tag. Include a proposed name in the review draft when none was provided; use the approved name when publishing. Append an emoji only when the maintainer requests one.
 3. **Release commit range**. `git log <previous-tag>..V<version> --oneline` gives the raw material.
 4. **User-visible behavior changes**. Scan the full commit message bodies (not just subjects) for narrowed detection, removed features, or controlled regressions. These belong in notes even when they are not bug-fix-shaped, because users will encounter the changed boundary in production.
 5. **Issue reporters and PR contributors in this cycle**. Derive them from what the release actually contains, never from a date window of closed issues: `git log --format='%an' <prev>..<tag>` for contributors, and the issue numbers the range's own commit messages cite for reporters, checking each is `state_reason: completed` and was fixed here rather than merely referenced as background. A closing window silently pulls in `not_planned` issues and everything the PREVIOUS release fixed, which is how V1.55.0 nearly shipped 30 names where 8 were real. Keep it short, for example `Issue reporters and PR contributors this cycle: @a · @b.` Exclude `tw93`, `youxi798` and bots.
@@ -63,7 +63,7 @@ No `---` separators between sections, and no trailing repository link; the publi
 ### Format rules (all are documented bugs that have shipped before)
 
 - **Body h1 is just `Mole`**. Version, codename, and emoji live only in the `--title` argument (`V<version> <CodeName>`); repeating them in the body header is redundant and has been explicitly rejected before.
-- **No em dash anywhere**. Use commas, periods, colons, semicolons, or parentheses.
+- **No em dash anywhere**. Use commas, periods, colons or semicolons. Parentheses are not a substitute: supplementary remarks become their own clause or sentence.
 - **No sponsor list by default**. The current public release style thanks issue reporters and PR contributors for this cycle only.
 - **No emoji except the version emoji in the release title**. Body section headers stay plain, including `### Thanks` (the old `Thanks 💖` header is gone from the published pages).
 - **No inline PR refs, no inline `@handle` thanks**. PRs and people belong in the dedicated Thanks block only.
@@ -72,6 +72,7 @@ No `---` separators between sections, and no trailing repository link; the publi
 - **English block first, 中文 block second**. Same numbered order in both blocks. Same number of items.
 - **Order items by user-perceived impact, not commit chronology**. Headline change first; internal safety hardening, performance, and bug fixes follow.
 - **Do not describe overview icons that no longer exist**. Analyze overview rows are text-only because emoji width and baselines vary across terminals. If icons return later, they must not imply that user data such as iOS Backups, Xcode Archives, or Old Downloads is safe to delete.
+- **A behavior added and then revised inside the cycle is described as its final state.** Before writing "instead of" or "no longer", `git grep` the previous tag for the old behavior: the V1.77.0 draft said orphaned dev servers are "reported instead of stopped", while V1.76.0 had no such scan and the stopping variant never shipped.
 - **Verify every command mentioned in the notes actually exists in HEAD**. The deleted `mo check` / `mo doctor` commands nearly shipped in notes as a "feature" after they were removed.
 - **An incident or troubleshooting note is one sentence of symptom plus one command**. No cause taxonomy, no command per branch; the user needs the one line that gets them unstuck. Match the previous release's language treatment for that note: if the last release carried it in one language, do not add a second.
 - **Keep the Mole Mac App cross-link to one restrained, fact-backed paragraph**. Validate the product scope, price, updates, refund window, and download URL against the current homepage before publishing.
@@ -86,9 +87,7 @@ gh release edit V<version> --repo tw93/Mole \
   --notes-file <path-to-draft>
 ```
 
-**Never** `gh release create`, it conflicts with the release the workflow already made.
-
-Then add the six reactions with this skill's helper (path is relative to this SKILL.md, not the repo-root `scripts/`): `bash "$(dirname <this SKILL.md>)/scripts/post-reactions.sh" V<version>`.
+Then add the six reactions (`+1`, `laugh`, `hooray`, `heart`, `rocket`, `eyes`) with the helper next to this SKILL.md, not the repo-root `scripts/`: `bash "$(dirname <this SKILL.md>)/scripts/post-reactions.sh" V<version>`.
 
 ## After publish
 
@@ -100,9 +99,4 @@ Then add the six reactions with this skill's helper (path is relative to this SK
 This skill is user-invocable only. It must not run unprompted:
 
 - If the user mentions release notes in passing, draft only; do not call `gh release edit`.
-- If `gh release view` shows the release does not exist yet, wait for the workflow; do not create a competing release manually.
 - If the user has not given an explicit "publish" / "提交" signal, stop after the draft.
-
-## Helper script
-
-`scripts/post-reactions.sh <tag>` lives next to this SKILL.md and adds the six reactions (`+1`, `laugh`, `hooray`, `heart`, `rocket`, `eyes`) to the release.

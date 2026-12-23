@@ -46,7 +46,7 @@ run_brew_cleanup_preview() {
     local preview_file="$2"
 
     HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_COLOR=1 NONINTERACTIVE=1 \
-        run_with_timeout "$timeout_seconds" brew cleanup --prune=30 --dry-run > "$preview_file" 2>&1
+        run_with_interruptible_timeout "$timeout_seconds" brew cleanup --prune=30 --dry-run > "$preview_file" 2>&1
 }
 
 # Print a `brew cleanup --dry-run` result as one total row plus one row per
@@ -75,7 +75,7 @@ show_brew_cleanup_preview() {
         if [[ "$path" =~ /Cellar/([^/]+)/([^/]+)$ ]]; then
             label="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
         else
-            label="${path/#$HOME/~}"
+            label=$(mole_tilde_path "$path")
         fi
         label=$(mole_terminal_safe_text "$label")
         [[ -n "$size" ]] && label+=" · $(mole_terminal_safe_text "$size")"
@@ -92,6 +92,23 @@ show_brew_cleanup_preview() {
         echo -e "  ${YELLOW}${ICON_DRY_RUN}${NC} Homebrew cleanup · $(mole_count_label "${#rows[@]}" item)"
     fi
     printf '    %s\n' "${rows[@]}"
+}
+
+# Homebrew formats its cleanup total with Formatter.disk_usage_readable: at
+# most one decimal and B, KB, MB or GB, in decimal units since Homebrew 5.0
+# (1KB = 1000 bytes). Older releases used 1024 with the same labels, which
+# reads a few percent low here. Print that size in KB for the run total, or
+# nothing when the text is not such a size.
+brew_cleanup_size_kb() {
+    [[ "${1:-}" =~ ^([0-9]+)(\.([0-9]))?(B|KB|MB|GB)$ ]] || return 0
+    local tenths=$((10#${BASH_REMATCH[1]} * 10 + 10#${BASH_REMATCH[3]:-0}))
+    local multiplier=1
+    case "${BASH_REMATCH[4]}" in
+        KB) multiplier=1000 ;;
+        MB) multiplier=1000000 ;;
+        GB) multiplier=1000000000 ;;
+    esac
+    echo "$(((tenths * multiplier + 10239) / 10240))"
 }
 
 # The window only counts a finished cleanup, which is the only one stamped.
@@ -297,7 +314,14 @@ clean_homebrew() {
     # glimwell: under `clean --only` brew cleanup runs only when selected.
     glimwell_clean_step_selected "Homebrew cleanup" || return 0
     local _MOLE_SELECTED_STEP=1
-    local cleanup_timeout="${MOLE_TIMEOUT_PKG_CLEANUP_SEC:-20}"
+    # `brew cleanup` loads every installed formula and cask and walks the
+    # prefix before it removes anything, so its time follows the install, not
+    # the cache. On an Intel Mac (i5-5350U, macOS 12.7.6, 122 formulae and 17
+    # casks) the preview took 55.6s cold and 32.8s warm, so the 20s package
+    # budget stopped every run, none was ever stamped, and 3.3GB stayed (2.7GB
+    # of it the cabal_cache a source build left). It gets the 120s mo update
+    # gives brew, interruptible so Ctrl-C need not wait that out (#2121).
+    local cleanup_timeout=120
     local autoremove_preview_timeout="${MOLE_TIMEOUT_PKG_LIST_SEC:-10}"
     local brew_cache_file="${HOME}/.cache/mole/brew_last_cleanup"
     if [[ "${DRY_RUN:-false}" == "true" ]]; then
@@ -316,6 +340,11 @@ clean_homebrew() {
                 if [[ -t 1 ]]; then stop_inline_spinner; fi
                 if [[ $dry_run_cleanup_exit -eq 0 ]]; then
                     show_brew_cleanup_preview "$dry_run_cleanup_file" && note_activity
+                elif mole_rc_signal "$dry_run_cleanup_exit"; then
+                    # With the terminal handed to brew, its 130 is the only
+                    # sign of Ctrl-C this shell gets.
+                    _mole_record_clean_cancellation "$dry_run_cleanup_exit" "Homebrew cleanup preview"
+                    return "$dry_run_cleanup_exit"
                 elif mole_rc_timeout "$dry_run_cleanup_exit"; then
                     echo -e "  ${GRAY}${ICON_WARNING}${NC} Homebrew cleanup preview timed out · run ${GRAY}brew cleanup --dry-run${NC} manually"
                     note_activity
@@ -357,8 +386,10 @@ clean_homebrew() {
     brew_tmp_file=$(create_temp_file)
     snapshot_homebrew_active_links || true
     if [[ -t 1 ]]; then MOLE_SPINNER_PREFIX="  " start_inline_spinner "Homebrew cleanup..."; fi
-    HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 NONINTERACTIVE=1 \
-        run_with_timeout "$cleanup_timeout" brew cleanup --prune=30 > "$brew_tmp_file" 2>&1 || brew_exit=$?
+    # No color, as in the preview: HOMEBREW_COLOR colors even redirected
+    # output, and the summary line is read back from this file.
+    HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_COLOR=1 NONINTERACTIVE=1 \
+        run_with_interruptible_timeout "$cleanup_timeout" brew cleanup --prune=30 > "$brew_tmp_file" 2>&1 || brew_exit=$?
     if [[ -t 1 ]]; then stop_inline_spinner; fi
     restore_homebrew_active_links
     if mole_rc_signal "$brew_exit"; then
@@ -378,17 +409,29 @@ clean_homebrew() {
     if [[ "$brew_success" == "true" && -f "$brew_tmp_file" ]]; then
         local brew_output
         brew_output=$(cat "$brew_tmp_file" 2> /dev/null || echo "")
-        local removed_count freed_space
+        local removed_count freed_space freed_kb
         removed_count=$(printf '%s\n' "$brew_output" | grep -c "Removing:" 2> /dev/null || true)
-        freed_space=$(printf '%s\n' "$brew_output" | grep -o "[0-9.]*[KMGT]B freed" 2> /dev/null | tail -1 || true)
+        # The real run's twin of the line show_brew_cleanup_preview reads.
+        freed_space=$(printf '%s\n' "$brew_output" |
+            sed -n 's/^==> This operation has freed approximately \(.*\) of disk space\.$/\1/p' | tail -1 || true)
+        freed_kb=$(brew_cleanup_size_kb "$freed_space")
+        [[ -n "$freed_kb" ]] || freed_space=""
         if [[ $removed_count -gt 0 ]] || [[ -n "$freed_space" ]]; then
             if [[ -n "$freed_space" ]]; then
                 echo -e "  ${GREEN}${ICON_SUCCESS}${NC} Homebrew cleanup${NC} · ${GREEN}$freed_space${NC}"
+                mole_add_cleaned_row "$removed_count" "$freed_kb"
                 note_activity
             else
                 echo -e "  ${GREEN}${ICON_SUCCESS}${NC} Homebrew cleanup · $(mole_count_label "${removed_count}" item)"
                 note_activity
             fi
+        fi
+        # Like the Docker prunes, every successful cleanup is logged, with
+        # Homebrew's size when it printed one.
+        if [[ -n "$freed_space" ]]; then
+            log_operation "${MOLE_CURRENT_COMMAND:-clean}" "REMOVED" "brew cleanup" "owner command: $freed_space"
+        else
+            log_operation "${MOLE_CURRENT_COMMAND:-clean}" "REMOVED" "brew cleanup" "owner command"
         fi
     elif mole_rc_timeout "$brew_exit"; then
         echo -e "  ${GRAY}${ICON_WARNING}${NC} Homebrew cleanup timed out · run ${GRAY}brew cleanup${NC} manually"

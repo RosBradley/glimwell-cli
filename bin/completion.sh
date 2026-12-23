@@ -55,9 +55,11 @@ emit_fish_completions() {
     printf 'complete -f -c %s -n "__fish_seen_subcommand_from purge" -l debug -d "Show detailed logs"\n' "$cmd"
     printf 'complete -f -c %s -n "__fish_seen_subcommand_from purge" -l help -s h -d "Show help"\n' "$cmd"
     printf '\n'
-    printf 'complete -f -c %s -n "not __fish_mole_no_subcommand" -a bash -d "generate bash completion" -n "__fish_see_subcommand_path completion"\n' "$cmd"
-    printf 'complete -f -c %s -n "not __fish_mole_no_subcommand" -a zsh -d "generate zsh completion" -n "__fish_see_subcommand_path completion"\n' "$cmd"
-    printf 'complete -f -c %s -n "not __fish_mole_no_subcommand" -a fish -d "generate fish completion" -n "__fish_see_subcommand_path completion"\n' "$cmd"
+    local shell_name
+    for shell_name in bash zsh fish; do
+        printf 'complete -f -c %s -n "__fish_seen_subcommand_from completion; and not __fish_seen_subcommand_from bash zsh fish" -a %s -d "generate %s completion"\n' \
+            "$cmd" "$shell_name" "$shell_name"
+    done
 }
 
 # A dotfile chain is followed to its final file; a broken link or a cycle
@@ -68,6 +70,39 @@ _completion_rc_target() {
     return 1
 }
 
+# Rewrite the resolved config $1 without Mole's completion lines. grep exits 1
+# when no line is left, which is still a complete copy; any higher status means
+# the copy is short (a full disk, for one), so the config is left as it was.
+_completion_strip_mole_lines() {
+    local target="$1" original_mode="" temp_file="" grep_rc=0
+    original_mode="$("$STAT_BSD" -f '%Mp%Lp' "$target" 2> /dev/null || true)"
+    # Beside the target, so the final mv is a rename within one file system.
+    temp_file="$(mktemp "${target%/*}/.mole-completion.XXXXXX")" || {
+        log_error "Could not create a temporary file, so $target was left unchanged"
+        return 1
+    }
+    # >| because mktemp already created the file and noclobber may be set.
+    grep -Ev "$MOLE_COMPLETION_LINE_PATTERN" "$target" >| "$temp_file" || grep_rc=$?
+    # A redirect that cannot open the file also returns 1, like a grep that
+    # kept no line, so 1 only counts when the target has nothing else to keep.
+    if [[ $grep_rc -eq 1 ]] && grep -Eqv "$MOLE_COMPLETION_LINE_PATTERN" "$target"; then
+        grep_rc=2
+    fi
+    if [[ $grep_rc -gt 1 ]]; then
+        rm -f "$temp_file" || true # SAFE: exact mktemp-created scratch file
+        log_error "Could not rewrite $target, so it was left unchanged"
+        return 1
+    fi
+    if ! mv "$temp_file" "$target"; then
+        rm -f "$temp_file" || true # SAFE: exact mktemp-created scratch file
+        log_error "Could not replace $target, so it was left unchanged"
+        return 1
+    fi
+    if [[ -n "$original_mode" ]]; then
+        chmod "$original_mode" "$target" 2> /dev/null || true
+    fi
+}
+
 remove_stale_completion_entries() {
     local config_file="$1"
     local success_message="$2"
@@ -76,21 +111,30 @@ remove_stale_completion_entries() {
         return 1
     fi
 
-    local original_mode="" temp_file target
+    local target
     target="$(_completion_rc_target "$config_file")" || return 1
-    original_mode="$("$STAT_BSD" -f '%Mp%Lp' "$target" 2> /dev/null || true)"
-    temp_file="$(mktemp)"
-    grep -Ev "$MOLE_COMPLETION_LINE_PATTERN" "$target" > "$temp_file" || true
-    mv "$temp_file" "$target"
-    [[ -n "$original_mode" ]] && chmod "$original_mode" "$target" 2> /dev/null || true
+    _completion_strip_mole_lines "$target" || return 1
     [[ -n "$success_message" ]] && echo -e "${GREEN}${ICON_SUCCESS}${NC} $success_message"
     return 0
 }
 
 if [[ $# -gt 0 ]]; then
     normalized_args=()
-    for arg in "$@"; do
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        shift
         case "$arg" in
+            --)
+                case "${#normalized_args[@]}:$#:${1:-}" in
+                    0:1:bash | 0:1:zsh | 0:1:fish) normalized_args+=("$1") ;;
+                    1:0:) ;;
+                    *)
+                        printf '%s\n' 'Usage: glimwell completion [--dry-run] [bash|zsh|fish]' >&2
+                        exit 1
+                        ;;
+                esac
+                break
+                ;;
             "--dry-run" | "-n")
                 export MOLE_DRY_RUN=1
                 ;;
@@ -193,9 +237,9 @@ if [[ $# -eq 0 ]]; then
         fi
 
         mkdir -p "$fish_dir"
-        "$completion_name" completion fish > "$mole_file"
+        "$completion_name" completion fish >| "$mole_file"
         # gw.fish sources glimwell.fish so Fish loads gw completions on `gw<Tab>`
-        printf '# Glimwell completions for gw (short name) -- auto-generated, do not edit\n' > "$mo_file"
+        printf '# Glimwell completions for gw (short name) -- auto-generated, do not edit\n' >| "$mo_file"
         printf 'source %s\n' "$mole_file" >> "$mo_file"
 
         if [[ -f "$mole_file" ]]; then
@@ -230,15 +274,8 @@ if [[ $# -eq 0 ]]; then
                 echo -e "${GRAY}${ICON_REVIEW} [DRY RUN] Would remove stale completion entries from $config_file${NC}"
                 echo ""
             else
-                original_mode=""
                 target="$(_completion_rc_target "$config_file")" || exit 1
-                original_mode="$("$STAT_BSD" -f '%Mp%Lp' "$target" 2> /dev/null || true)"
-                temp_file="$(mktemp)"
-                grep -Ev "$MOLE_COMPLETION_LINE_PATTERN" "$target" > "$temp_file" || true
-                mv "$temp_file" "$target"
-                if [[ -n "$original_mode" ]]; then
-                    chmod "$original_mode" "$target" 2> /dev/null || true
-                fi
+                _completion_strip_mole_lines "$target" || exit 1
                 echo -e "${GREEN}${ICON_SUCCESS}${NC} Removed stale completion entries from $config_file"
                 echo ""
             fi
@@ -255,15 +292,8 @@ if [[ $# -eq 0 ]]; then
             exit 0
         fi
 
-        original_mode=""
         target="$(_completion_rc_target "$config_file")" || exit 1
-        original_mode="$("$STAT_BSD" -f '%Mp%Lp' "$target" 2> /dev/null || true)"
-        temp_file="$(mktemp)"
-        grep -Ev "$MOLE_COMPLETION_LINE_PATTERN" "$target" > "$temp_file" || true
-        mv "$temp_file" "$target"
-        if [[ -n "$original_mode" ]]; then
-            chmod "$original_mode" "$target" 2> /dev/null || true
-        fi
+        _completion_strip_mole_lines "$target" || exit 1
         {
             echo ""
             echo "# Mole shell completion"
@@ -315,15 +345,8 @@ if [[ $# -eq 0 ]]; then
 
     # Remove previous Mole completion lines to avoid duplicates
     if [[ -f "$config_file" ]]; then
-        original_mode=""
         target="$(_completion_rc_target "$config_file")" || exit 1
-        original_mode="$("$STAT_BSD" -f '%Mp%Lp' "$target" 2> /dev/null || true)"
-        temp_file="$(mktemp)"
-        grep -Ev "$MOLE_COMPLETION_LINE_PATTERN" "$target" > "$temp_file" || true
-        mv "$temp_file" "$target"
-        if [[ -n "$original_mode" ]]; then
-            chmod "$original_mode" "$target" 2> /dev/null || true
-        fi
+        _completion_strip_mole_lines "$target" || exit 1
     fi
 
     # Add completion line
@@ -346,7 +369,7 @@ case "$1" in
         cat << EOF
 _mole_completions()
 {
-    local cur_word prev_word subcommand
+    local cur_word prev_word subcommand i path
     cur_word="\${COMP_WORDS[\$COMP_CWORD]}"
     prev_word="\${COMP_WORDS[\$COMP_CWORD-1]}"
     subcommand="\${COMP_WORDS[1]}"
@@ -354,6 +377,24 @@ _mole_completions()
     if [ "\$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( \$(compgen -W "$command_words" -- "\$cur_word") )
     else
+        for ((i = 2; i < \$COMP_CWORD; i++)); do
+            [[ "\${COMP_WORDS[i]}" == -- ]] || continue
+            COMPREPLY=()
+            case "\$subcommand" in
+                analyze|analyse)
+                    while IFS= read -r path; do
+                        printf -v path '%q' "\$path"
+                        COMPREPLY+=("\$path")
+                    done < <(compgen -f -- "\$cur_word")
+                    ;;
+                completion)
+                    if (( i == 2 && \$COMP_CWORD == 3 )); then
+                        COMPREPLY=( \$(compgen -W "bash zsh fish" -- "\$cur_word") )
+                    fi
+                    ;;
+            esac
+            return 0
+        done
         case "\$subcommand" in
             clean)
                 case "\$prev_word" in
@@ -404,7 +445,7 @@ EOF
         printf '    fi\n'
         printf "    case \"\$words[2]\" in\n"
         printf '        clean)\n'
-        printf '            _arguments \\\n'
+        printf '            _arguments -S \\\n'
         printf "                '--dry-run[Preview cleanup without making changes]' \\\\\n"
         printf "                '-n[Preview cleanup without making changes]' \\\\\n"
         printf "                '--external[Clean OS metadata from an external volume]:path:_files -/' \\\\\n"
@@ -413,19 +454,19 @@ EOF
         printf "                '(-h --help)'{-h,--help}'[Show help]'\n"
         printf '            ;;\n'
         printf '        analyze|analyse)\n'
-        printf '            _arguments \\\n'
+        printf '            _arguments -S \\\n'
         printf "                '--json[Output analysis as JSON]' \\\\\n"
         printf "                '(-h --help)'{-h,--help}'[Show help]' \\\\\n"
         printf "                '*:path:_files'\n"
         printf '            ;;\n'
         printf '        history)\n'
-        printf '            _arguments \\\n'
+        printf '            _arguments -S \\\n'
         printf "                '--json[Output history as JSON]' \\\\\n"
         printf "                '--limit[Limit recent entries]:limit:' \\\\\n"
         printf "                '(-h --help)'{-h,--help}'[Show help]'\n"
         printf '            ;;\n'
         printf '        purge)\n'
-        printf '            _arguments \\\n'
+        printf '            _arguments -S \\\n'
         printf "                '--paths[Edit custom scan directories]' \\\\\n"
         printf "                '--dry-run[Preview purge actions without making changes]' \\\\\n"
         printf "                '-n[Preview purge actions without making changes]' \\\\\n"
@@ -435,7 +476,7 @@ EOF
         printf "                '(-h --help)'{-h,--help}'[Show help]'\n"
         printf '            ;;\n'
         printf '        completion)\n'
-        printf "            _arguments '1:shell:(bash zsh fish)'\n"
+        printf "            _arguments -S '1:shell:(bash zsh fish)'\n"
         printf '            ;;\n'
         printf '        *)\n'
         printf "            _describe 'subcommand' subcommands\n"
@@ -458,9 +499,6 @@ EOF
         printf '        end\n'
         printf '    end\n'
         printf '    return 0\n'
-        printf 'end\n\n'
-        printf 'function __fish_see_subcommand_path\n'
-        printf '    string match -q -- "completion" (commandline -opc)[1]\n'
         printf 'end\n'
         ;;
     *)

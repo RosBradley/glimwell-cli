@@ -132,7 +132,9 @@ glimwell_load_menu_items() {
     local spec cell label kind args column
     local -a cells=()
     for spec in "${GLIMWELL_BUILTIN_ROWS[@]}"; do
-        IFS=';' read -r -a cells <<< "$spec"
+        # No here-string: bash 3.2 writes one to a temp file, which fails
+        # when the temp folder cannot be written.
+        IFS=';' read -r -a cells < <(printf '%s\n' "$spec")
         column=0
         for cell in "${cells[@]}"; do
             label="${cell%%|*}"
@@ -495,6 +497,9 @@ glimwell_run_and_return() {
     # The command starts with the default action, so it still stops.
     trap ':' INT
     if [[ "$full_screen" != "true" && -n "$work" && -x "$pane" ]]; then
+        # The pane keeps the command's own program status report (OSC 7501)
+        # to itself, so say here that work has started.
+        mole_report_program_status working
         local -a extra_args=()
         local labels
         labels="$(_glimwell_summary_labels "$@")"
@@ -535,6 +540,8 @@ glimwell_run_and_return() {
         rm -f "$work/cancelled" "$work/unstarted" # SAFE: files inside this run's own mktemp folder
         rmdir "$work" 2> /dev/null || true
     fi
+    # The command has returned and the menu waits again.
+    mole_report_program_status idle
     hide_cursor
     _glimwell_clear_all
 }
@@ -551,7 +558,7 @@ glimwell_menu_activate() {
     case "$kind" in
         mole)
             local -a words=()
-            read -r -a words <<< "$args"
+            read -r -a words < <(printf '%s\n' "$args")
             # The command screen is named after the row, plus the variant.
             local column="${GLIMWELL_MENU_COLS[index]:-0}"
             GLIMWELL_RUN_TITLE="${GLIMWELL_MENU_LABELS[index - column]}"
@@ -813,6 +820,10 @@ show_help() {
 # for the release installed here or an older one; a git folder shows Mole's.
 read_update_message_cache() {
     local message installed offered
+    if _glimwell_mole_updater_for_tests; then
+        _glimwell_official_read_update_message_cache "$@"
+        return
+    fi
     message="$(_glimwell_official_read_update_message_cache "$@")"
     installed="$(_glimwell_release_version)" || installed=""
     if [[ "$message" =~ ^Glimwell\ ([0-9.]+)\ available ]]; then

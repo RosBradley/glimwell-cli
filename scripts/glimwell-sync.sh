@@ -29,7 +29,7 @@ die() {
 # removed. An entry ending in / covers everything under it.
 readonly GLIMWELL_REMOVED=(
     README.md README_CN.md README_DE.md README_FR.md README_JA.md README_KR.md
-    README_PL.md README_RU.md README_TW.md README_UA.md
+    README_PL.md README_PT-BR.md README_RU.md README_TW.md README_UA.md
     CONTRIBUTORS.svg TRADEMARK.md
     docs/img/big-mole.png docs/img/mole-love.png docs/img/mole-banner.png
     .github/FUNDING.yml .github/CODEOWNERS

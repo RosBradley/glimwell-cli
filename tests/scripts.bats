@@ -21,6 +21,37 @@ setup() {
     mkdir -p "$HOME"
 }
 
+@test "check.sh checks nested library scripts for ShellCheck and Bash 3.2 escapes" {
+    local root="$BATS_TEST_TMPDIR/nested" script
+    script="$root/lib/one/two/nested file.sh"
+    mkdir -p "$root"/{scripts,bin,lib/one/two,tests}
+    # Stop before unrelated Python audits and stub out the Go checks.
+    sed '/^# Same body, different name/,$d' "$PROJECT_ROOT/scripts/check.sh" > "$root/scripts/check.sh"
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/golangci-lint"
+    chmod +x "$root/bin/golangci-lint"
+    local file
+    for file in mole install.sh bin/example.sh lib/one/example.sh; do
+        printf '#!/bin/bash\n' > "$root/$file"
+    done
+    cat > "$root/bin/shellcheck" <<'SH'
+#!/bin/bash
+for file in "$@"; do
+    if [[ "$file" == "lib/one/two/nested file.sh" ]]; then
+        echo "checked nested file"
+        exit 1
+    fi
+done
+exit 0
+SH
+    chmod +x "$root/bin/shellcheck"
+    printf '%s\n' "value=\$'\\u200d'" > "$script"
+    run env PATH="$root/bin:$PATH" /bin/bash "$root/scripts/check.sh" --no-format
+    [ "$status" -eq 1 ] && [[ "$output" == *"checked nested file"* ]] || { echo "$output"; return 1; }
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/shellcheck"
+    run env PATH="$root/bin:$PATH" /bin/bash "$root/scripts/check.sh" --no-format
+    [ "$status" -eq 1 ] && [[ "$output" == *"nested file.sh:1:"* ]] || { echo "$output"; return 1; }
+}
+
 @test "check.sh --help shows usage information" {
     run "$PROJECT_ROOT/scripts/check.sh" --help
     [ "$status" -eq 0 ]
@@ -85,6 +116,18 @@ EOF
 
     run /bin/bash -c "grep -q 'Mole Test Runner' '$PROJECT_ROOT/scripts/test.sh'"
     [ "$status" -eq 0 ]
+}
+
+@test "test.sh refuses a checkout under /private/tmp and says where to run it" {
+    local root
+    root=$(mktemp -d /private/tmp/mole-test-gate.XXXXXX)
+    mkdir -p "$root/scripts"
+    cp "$PROJECT_ROOT/scripts/test.sh" "$root/scripts/test.sh"
+    run /bin/bash "$root/scripts/test.sh"
+    rm -rf "$root" # SAFE: exact mktemp-created gate fixture under /private/tmp
+    [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"under /private/tmp"* ]] || return 1
+    [[ "$output" == *"under your home directory"* ]]
 }
 
 @test "test.sh includes test lint step" {
@@ -370,7 +413,7 @@ EOF
     [ "$status" -eq 0 ]
 }
 
-@test "setup-quick-launchers.sh generates Raycast scripts with discoverable metadata" {
+generate_raycast_scripts() {
     local fake_bin="$HOME/fake-bin"
     mkdir -p "$fake_bin"
     cat > "$fake_bin/mo" <<'EOF'
@@ -381,6 +424,10 @@ EOF
 
     run env HOME="$HOME" TERM="dumb" PATH="$fake_bin:/usr/bin:/bin:/usr/sbin:/sbin" \
         "$PROJECT_ROOT/scripts/setup-quick-launchers.sh"
+}
+
+@test "setup-quick-launchers.sh generates Raycast scripts with discoverable metadata" {
+    generate_raycast_scripts
     [ "$status" -eq 0 ]
     [[ "$output" == *"Raycast: Mole Clean | Alfred keyword: clean"* ]] || return 1
     [[ "$output" == *"Raycast: Mole Status | Alfred keyword: status"* ]] || return 1
@@ -423,6 +470,28 @@ EOF
     [ "$status" -eq 0 ]
 }
 
+@test "Raycast runs the command before activating Terminal on cold start (#2543)" {
+    generate_raycast_scripts
+    [ "$status" -eq 0 ]
+    local fake_bin="$HOME/fake-bin"
+    cat > "$fake_bin/osascript" <<'EOF'
+#!/bin/bash
+cat >> "$HOME/terminal.applescript"
+EOF
+    chmod +x "$fake_bin/osascript"
+
+    run env TERM=dumb MO_LAUNCHER_APP=Terminal PATH="$fake_bin:/usr/bin:/bin" \
+        "$HOME/Library/Application Support/Raycast/script-commands/mole-status.sh"
+    [ "$status" -eq 0 ]
+    run cat "$HOME/terminal.applescript"
+    [ "$status" -eq 0 ]
+    [ "$output" = "set targetCommand to \"$fake_bin/mo status\"
+tell application \"Terminal\"
+    do script targetCommand
+    activate
+end tell" ]
+}
+
 @test "install.sh supports dev branch installs" {
     run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -439,6 +508,13 @@ EOF
     run grep -F 'run: python3 scripts/release_workflow_gate.py' "$PROJECT_ROOT/.github/workflows/release.yml"
     [ "$status" -eq 0 ]
     run env PYTHONDONTWRITEBYTECODE=1 python3 "$PROJECT_ROOT/tests/release_gate_test.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "release ledger check fails stale SYNC rows and only reports uncited fixes" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 not available"
+    command -v git > /dev/null 2>&1 || skip "git not available"
+    run env PYTHONDONTWRITEBYTECODE=1 python3 "$PROJECT_ROOT/tests/release_ledger_check_test.py"
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
@@ -470,6 +546,105 @@ if shadowed:
     sys.exit(f"test.sh runs these sequentially but SERIAL misses them: {shadowed}")
 EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "Validation serial shard's extra files exist and are not sequential files" {
+    command -v python3 > /dev/null 2>&1 || skip "python3 not available"
+    run python3 - "$PROJECT_ROOT" <<'EOF'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+workflow = (root / ".github/workflows/test.yml").read_text()
+serial = re.findall(r"^\s+SERIAL: (.+)$", workflow, re.M)
+also = re.findall(r"^\s+SERIAL_SHARD_ALSO: (.+)$", workflow, re.M)
+if len(serial) != 1 or len(also) != 1:
+    sys.exit(f"expected one SERIAL and one SERIAL_SHARD_ALSO line, got {serial!r} {also!r}")
+names = also[0].split()
+missing = sorted(n for n in names if not (root / "tests" / f"{n}.bats").is_file())
+if missing:
+    sys.exit(f"SERIAL_SHARD_ALSO names missing test files: {missing}")
+both = sorted(set(names) & set(serial[0].split()))
+if both:
+    sys.exit(f"SERIAL_SHARD_ALSO repeats sequential files: {both}")
+if '" $SERIAL $SERIAL_SHARD_ALSO "' not in workflow:
+    sys.exit("the shard split no longer routes SERIAL_SHARD_ALSO to the serial shard")
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "test runner lints test files in parallel and reports every failure in order" {
+    command -v shellcheck > /dev/null 2>&1 || skip "shellcheck not available"
+    local lint_script="$HOME/lint-test-files.sh"
+    python3 - "$PROJECT_ROOT/scripts/test.sh" "$lint_script" <<'PYTHON'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = '\nlint_test_files() {'
+end = '\necho "1. Linting test scripts..."'
+assert source.count(start) == source.count(end) == 1
+Path(sys.argv[2]).write_text(start + source.split(start, 1)[1].split(end, 1)[0])
+PYTHON
+    local dir="$HOME/lint-fixtures"
+    mkdir -p "$dir"
+    local i
+    for i in 1 2 3 4 5 6; do
+        printf '#!/bin/bash\necho "clean %s"\n' "$i" > "$dir/clean_$i.sh"
+    done
+    # shellcheck disable=SC2016  # literal fixture bodies with the lint findings
+    printf '#!/bin/bash\necho $1\n' > "$dir/broken_a.sh"
+    # shellcheck disable=SC2016  # literal fixture bodies with the lint findings
+    printf '#!/bin/bash\nls $2\n' > "$dir/broken_b.sh"
+
+    run env LINT_SCRIPT="$lint_script" DIR="$dir" PROJECT_ROOT="$PROJECT_ROOT" STUB="$HOME" \
+        /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+TEST_SYSTEM_STUB_DIR="$STUB/lint-run-clean"
+source "$LINT_SCRIPT"
+lint_test_files "$DIR"/clean_*.sh || exit 1
+echo "clean passed"
+TEST_SYSTEM_STUB_DIR="$STUB/lint-run-broken"
+rc=0
+lint_test_files "$DIR"/*.sh || rc=$?
+echo "broken rc=$rc"
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"clean passed"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"broken rc=1"* ]] || { echo "$output"; return 1; }
+    # shellcheck disable=SC2016  # the literal source lines shellcheck quotes back
+    [[ "$output" == *"broken_a.sh line 2"*'echo $1'* ]] || { echo "$output"; return 1; }
+    # shellcheck disable=SC2016  # the literal source lines shellcheck quotes back
+    [[ "$output" == *"broken_b.sh line 2"*'ls $2'* ]] || { echo "$output"; return 1; }
+}
+
+@test "MOLE_TEST_BATS_ONLY runs the Bats step alone and still fails a red Bats run" {
+    local stub="$HOME/bats-only-stubs"
+    local calls="$HOME/bats-only-calls.log"
+    mkdir -p "$stub"
+    local tool
+    for tool in shellcheck go; do
+        printf '#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' "$tool" "$calls" > "$stub/$tool"
+    done
+    # shellcheck disable=SC2016  # the stub body expands when the stub runs
+    printf '#!/bin/bash\nif [[ "$1" == --help ]]; then echo "--formatter"; exit 0; fi\necho "bats $*" >> "%s"\nexit "${STUB_BATS_RC:-0}"\n' "$calls" > "$stub/bats"
+    chmod +x "$stub"/*
+
+    local rc
+    for rc in 0 1; do
+        : > "$calls"
+        run env PATH="$stub:$PATH" STUB_BATS_RC="$rc" MOLE_TEST_BATS_ONLY=1 TERM=dumb CI= GITHUB_ACTIONS= \
+            /bin/bash "$PROJECT_ROOT/scripts/test.sh" tests/core_common.bats
+        [ "$status" -eq "$rc" ] || { echo "rc=$rc: $output"; cat "$calls"; return 1; }
+        [[ "$output" == *"Skipped, MOLE_TEST_BATS_ONLY=1"* ]] || { echo "$output"; return 1; }
+        [[ "$output" == *"Steps 3-6 skipped"* ]] || { echo "$output"; return 1; }
+        [[ "$output" != *"Testing installation"* ]] || { echo "$output"; return 1; }
+        grep -q '^bats .*tests/core_common.bats' "$calls" || { cat "$calls"; return 1; }
+        if grep -q '^shellcheck \|^go ' "$calls"; then
+            cat "$calls"
+            return 1
+        fi
+    done
 }
 
 @test "release workflow keeps Homebrew distribution on official core only" {
@@ -534,6 +709,32 @@ SCRIPT
             [[ "$output" == $'COUNT=3\nARG=--jobs\nARG=2\nARG=--no-parallelize-within-files' ]] || { echo "$output"; return 1; }
         fi
     done
+}
+
+@test "test runner schedules parallel Bats files largest-first without dropping any file" {
+    local lpt_script="$HOME/bats-lpt.sh"
+    python3 - "$PROJECT_ROOT/scripts/test.sh" "$lpt_script" <<'PYTHON'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+start = '\n    # Longest-processing-time-first (LPT) scheduling for parallel Bats runs:'
+end = '\n    # Main run (parallel when bats_opts has --jobs, skipped if no files remain).'
+assert source.count(start) == source.count(end) == 1
+Path(sys.argv[2]).write_text(start + source.split(start, 1)[1].split(end, 1)[0])
+PYTHON
+    printf 'small\n' > "$HOME/a_small.bats"
+    printf 'medium content here\n' > "$HOME/m_medium.bats"
+    printf 'largest file content right here for LPT scheduling\n' > "$HOME/z_large.bats"
+
+    run env LPT_SCRIPT="$lpt_script" HOME="$HOME" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+bats_opts=(--jobs 4 --no-parallelize-within-files)
+set -- "$HOME/a_small.bats" "$HOME/m_medium.bats" "$HOME/z_large.bats"
+source "$LPT_SCRIPT"
+printf '%s\n' "$@"
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "$HOME/z_large.bats"$'\n'"$HOME/m_medium.bats"$'\n'"$HOME/a_small.bats" ]] || { echo "$output"; return 1; }
 }
 
 @test "skill command audit rejects commands and flags the CLI does not have" {
@@ -752,6 +953,8 @@ incident_ledger() {
         "Fixed is not a commit=${good/$head/later}"
         "Introduced is not a commit=${good/unknown/soon}"
         "Reported is not a date=${good/2026-10-26/Oct 26}"
+        "Reported is not a date=${good/2026-10-26/2025-02-29}"
+        "Symptom is empty=${good/A defect/ }"
         "I-01 repeats=$good"$'\n'"$good"
         "expected 7 cells=${good/ unit |/}"
     )
@@ -765,6 +968,13 @@ incident_ledger() {
         [[ "$(printf '%s\n' "$output" | grep -c .)" -eq 1 ]] || { echo "$expected: $output"; return 1; }
         [[ "$output" == *"$expected"* ]] || { echo "$expected: $output"; return 1; }
     done
+}
+
+@test "incident audit rejects a missing Incidents heading" {
+    printf '## Archive\n' > "$BATS_TEST_TMPDIR/incidents.md"
+    run python3 "$PROJECT_ROOT/scripts/audit_incidents.py" --ledger "$BATS_TEST_TMPDIR/incidents.md"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"missing ## Incidents"* ]]
 }
 
 @test "incident audit finds Bats, Go and Python tests and gate scripts as catchers" {
@@ -909,4 +1119,148 @@ PYTHON
     [ "$status" -eq 0 ]
     run grep -F 'python3 scripts/audit_incidents.py' "$PROJECT_ROOT/.github/workflows/test.yml"
     [ "$status" -eq 0 ]
+}
+
+# Exercise the CI script without reading the host's installed applications.
+setup_bundle_audit() {
+    local root="$HOME/audit"
+    mkdir -p "$root/scripts" "$root/lib/core" "$root/system/Known.app/Contents" "$root/apps"
+    printf 'org.example.known\n' > "$root/system/Known.app/Contents/Info.plist"
+    cat > "$root/lib/core/common.sh" <<'EOF'
+SYSTEM_CRITICAL_BUNDLES=(org.example.known)
+DATA_PROTECTED_BUNDLES=(org.example.data)
+bundle_matches_pattern() { [[ "$1" == "$2" ]]; }
+plutil() { cat "$4"; }
+find() {
+    /usr/bin/find "$@" || return 1
+    [[ "$1" != system || "${FAIL_ENUMERATION:-0}" != 1 ]]
+}
+EOF
+    sed -e 's|/System/Applications|system|g' -e 's|/Applications|apps|g' \
+        "$PROJECT_ROOT/scripts/audit_bundle_drift.sh" > "$root/scripts/audit.sh"
+}
+
+@test "bundle drift audit distinguishes full coverage from a new system app" {
+    setup_bundle_audit
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"all system apps covered"* ]] || return 1
+
+    mkdir -p "$HOME/audit/system/New.app/Contents"
+    printf 'org.example.new\n' > "$HOME/audit/system/New.app/Contents/Info.plist"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"org.example.new"* ]] || return 1
+}
+
+@test "bundle drift audit rejects incomplete system enumeration even after valid output" {
+    setup_bundle_audit
+    run env FAIL_ENUMERATION=1 /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"incomplete"* ]] || return 1
+    [[ "$output" != *"all system apps covered"* ]] || return 1
+}
+
+@test "bundle drift audit retains known drift when another system app has no readable identifier" {
+    setup_bundle_audit
+    mkdir -p "$HOME/audit/system/New.app/Contents" "$HOME/audit/system/Unknown.app/Contents"
+    printf 'org.example.new\n' > "$HOME/audit/system/New.app/Contents/Info.plist"
+    : > "$HOME/audit/system/Unknown.app/Contents/Info.plist"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"incomplete"* ]] || return 1
+    [[ "$output" == *"org.example.new"* ]] || return 1
+}
+
+@test "bundle drift audit rejects a missing system plist but tolerates an optional app" {
+    setup_bundle_audit
+    mkdir -p "$HOME/audit/apps/Optional.app"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 0 ]
+    mkdir -p "$HOME/audit/system/Unknown.app"
+    run /bin/bash "$HOME/audit/scripts/audit.sh"
+    [ "$status" -eq 1 ]
+    [[ "$output" != *"all system apps covered"* ]] || return 1
+}
+
+@test "bundle audit workflow reports incomplete scans separately from confirmed drift" {
+    local workflow="$PROJECT_ROOT/.github/workflows/bundle_audit.yml"
+    local root="$HOME/workflow"
+    mkdir -p "$root/scripts" "$root/bin"
+    cd "$root"
+    awk '/^        run: \|/ {block++; active=1; next} /^      - name:/ {active=0} active && /^          / {sub(/^          /, ""); print > ("step" block)}' "$workflow"
+    grep -Fq "AUDIT_STATUS: \${{ steps.drift.outputs.status }}" "$workflow"
+    grep -Fq "steps.drift.outcome != 'success'" "$workflow"
+    sed -i.bak 's|/tmp/audit.txt|audit.txt|g' step1 step2
+    cat > scripts/audit_bundle_drift.sh <<'AUDIT'
+#!/bin/bash
+echo "report $RESULT"
+exit "$RESULT"
+AUDIT
+    printf '%s\n' '#!/bin/bash' 'echo 15.0' > bin/sw_vers
+    cat > bin/gh <<'MOCK'
+#!/bin/bash
+echo "$*" >> calls
+if [[ "$2" == list ]]; then echo "$EXISTING_NUMBER"; fi
+MOCK
+    chmod +x scripts/audit_bundle_drift.sh bin/*
+    export PATH="$root/bin:$PATH" GITHUB_OUTPUT="$root/outputs"
+    local result title
+    for result in 0 1 2; do
+        : > outputs
+        : > calls
+        run env RESULT="$result" bash -e step1
+        [ "$status" -eq "$result" ]
+        if [[ "$result" == 0 ]]; then
+            [ ! -s outputs ]
+            continue
+        fi
+        [ "$(cat outputs)" = "status=$result" ]
+        title="Bundle audit incomplete on macOS 15.0"
+        if [[ "$result" == 2 ]]; then title="Bundle drift on macOS 15.0"; fi
+        export AUDIT_STATUS="$result"
+        EXISTING_NUMBER="" bash -e step2
+        grep -Fq -- "--search $title in:title" calls
+        grep -Fq "issue create --title $title --label bundle-drift --body report $result" calls
+        : > calls
+        EXISTING_NUMBER=42 bash -e step2
+        grep -Fxq "issue comment 42 --body report $result" calls
+        ! grep -q "issue create" calls || return 1
+    done
+}
+
+@test "bundle audit finds deeply grouped system apps without entering app bundles" {
+    setup_bundle_audit
+    local root="$HOME/audit"
+    mkdir -p "$root/system/Group/Sub Group/Tools/New.app/Contents" \
+        "$root/system/Known.app/Contents/Helpers/Private.app/Contents" \
+        "$root/apps/Group/Sub/Local.app/Contents" "$root/external/Linked.app/Contents"
+    printf 'org.example.deep\n' > "$root/system/Group/Sub Group/Tools/New.app/Contents/Info.plist"
+    printf 'org.example.private\n' > "$root/system/Known.app/Contents/Helpers/Private.app/Contents/Info.plist"
+    printf 'org.example.local\n' > "$root/apps/Group/Sub/Local.app/Contents/Info.plist"
+    printf 'org.example.linked\n' > "$root/external/Linked.app/Contents/Info.plist"
+    ln -s "$root/external/Linked.app" "$root/system/Linked.app"
+    ln -s "$root/system" "$root/system/Group/loop"
+
+    run /bin/bash "$root/scripts/audit.sh"
+    [ "$status" -eq 2 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"org.example.deep"* && "$output" == *"org.example.linked"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"org.example.private"* && "$output" != *"org.example.local"* ]] || return 1
+
+    ln -s "$root/absent" "$root/system/Group/Sub Group/Tools/Gone.app"
+    run /bin/bash "$root/scripts/audit.sh"
+    [ "$status" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"inventory incomplete"* && "$output" == *"org.example.deep"* ]] || return 1
+}
+
+@test "audit regression for assertion comments" {
+    run python3 -B "$PROJECT_ROOT/tests/test_audit_bats_comments.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Ran "* ]]
+}
+
+@test "audit regression for unclosed final test" {
+    run python3 -B "$PROJECT_ROOT/tests/test_audit_bats_assertions.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Ran "* ]]
 }

@@ -1,6 +1,6 @@
 # Bounds, Shell, TTY, and parsing
 
-Read this reference when changing Shell code, Bats tests, update/install flows, timeout wrappers, TTY handling, plist fixtures, or macOS-version-specific CI behavior. The defect classes and repo-wide probes stay in the parent `bugs` skill.
+Read this reference when changing Shell code, Bats tests, update/install flows, timeout wrappers, TTY handling, plist fixtures, or macOS-version-specific CI behavior. The defect classes and repo-wide probes stay in `bug-patterns.md` (formerly the `bugs` skill) beside this file.
 
 ## 4. An external command or its consumer is unbounded
 
@@ -116,3 +116,18 @@ A third predicate, `mole_rc_signal`, is true only for a status above 127 that `k
 - **macOS 14 Bash can fire errexit through an if-guarded exported mock**: a failing exported `sudo` function inside an `if fn; then` path may terminate a `set -e` script on that runner while passing locally. Around the first sudo probe, disable errexit only for the probe and restore it before validation-gate returns. CI-only failures must print exit status, output, and a mock call trace rather than a bare return-code assertion.
 - **Expected capability absence is not probe failure**: keep `ready`, `not applicable`, and `misconfigured or unknown` distinct. A Mac with standalone Command Line Tools and no Xcode app has no simulator surface, so missing `simctl` is a quiet skip; an explicit invalid `DEVELOPER_DIR` remains actionable. Tests prove the not-applicable path does not invoke the unavailable owner command or emit warning activity.
 - **Fixed-width prefixes may have a free-form remainder**: after validating numeric and enum columns, join the remaining fields instead of assigning semantic meaning to one whitespace token. Darwin process `comm` values can contain spaces; trimming them to the first word destroyed zombie-parent attribution for helper apps. Keep primary and fallback formats separate when their fields carry different semantics.
+
+## 20. External tool cold starts, version drift, PATH shims, and TTY/echo traps
+
+External tools and terminal wrappers fail differently on user machines than on warm developer laptops:
+
+- **Touch ID and non-TTY boundaries**: keep terminal echo ON while the macOS Touch ID dialog is up (`59fe037f`, `#2211`), and when stdin/stdout is not a TTY, list candidates and stop cleanly instead of drawing an interactive menu (`6123384c`, `#2179`).
+- **Cold starts and scale-dependent budgets**: wait out a cold `xcodebuild` start before judging simulators (`1e2d452b`, `#2202`); size the `go clean` timeout budget to the cache it resets (`70538d85`, `#2180`) and pin `GOTOOLCHAIN=local` so cache cleanup never triggers a remote toolchain download (`d374dc56`, `#2196`); give `brew cleanup` enough budget on slower Macs (`cd9ae05a`, `#2200`); and bound repeated artifact size probes (`67b7eba9`, `#2192`).
+- **PATH shims, CLI flag drift, and noisy stderr**: invoke `/usr/bin/perl` directly in installer probes and clean previews instead of a user-PATH `perl` shim (`a0128c03`, `#2151`); verify subcommand placement against new tool releases (`bun 1.4` cache commands, `72210bf8`, `#2201`); keep `lsof` warnings out of cached snapshots (`574d4f10`, `#2193`); and read volume types such as Time Machine from the mount table rather than inferring them from names (`404420ed`, `#2155`).
+
+Measurements behind the budgets in `.claude/rules/core.md` and `.claude/rules/clean-dev.md`:
+
+- **Darwin temp-root prune**: the first run on a long-lived root met 25,412 entries (2026-10-27); with 23k fixtures a per-entry Bash loop took 5.6s, the `find` plus one `grep -vxF` filter under 3s, and 0.08s once clean. A root held 126,196 entries on 2026-10-31 and four listings per run made `mo --version` take 1.89s; one listing per run plus the daily `mole.prune-stamp` brought it to 0.54s on the first run of a day and 0.15s after.
+- **`go clean -modcache` budget**: on an Intel Mac (macOS 12.7.6) a 2.86 GB, 96,649-file module cache took 31.1 s right after the row's size walk, and the flat 20 s stopped a user's 2.3 GB cache on every run. Kill points at 4, 5, 5.5, 6, 8 and 20 s into `go clean -modcache` never left a module Go trusts while files were missing.
+- **Cold `xcodebuild` for simctl**: a cold start took 12.1 s on an Intel Mac; at the old 2 s and 5 s bounds a cold `mo clean` skipped XCTestDevices and the simulator caches as unknown and left a 1.3 GB dyld cache, hence the shared 30 s.
+- **bun 1.4 outside a project**: `bun pm` refuses to run without a `package.json`, and a `mo clean` started from HOME skipped a 577 MB cache without a word until both calls moved into `_bun_pm_project_dir`.

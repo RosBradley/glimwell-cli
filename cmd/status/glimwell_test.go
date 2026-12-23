@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -220,7 +220,7 @@ func TestRefreshIntervalCyclesAndPersists(t *testing.T) {
 	want := []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, 500 * time.Millisecond, time.Second}
 	m := model{}
 	for i, w := range want {
-		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		next, _ := m.Update(tea.KeyPressMsg{Code: 'r', Text: "r"})
 		m = next.(model)
 		if m.refreshEvery() != w || loadRefreshInterval() != w {
 			t.Fatalf("press %d: refresh %v, saved %v, want %v", i+1, m.refreshEvery(), loadRefreshInterval(), w)
@@ -258,7 +258,7 @@ func TestRefreshIntervalSetsTheWaitAndShowsInTheFooter(t *testing.T) {
 			t.Errorf("%d columns: footer = %q", width, footer)
 		}
 	}
-	if !strings.Contains(stripANSI(m.View()), "R Refresh 5s") {
+	if !strings.Contains(stripANSI(m.View().Content), "R Refresh 5s") {
 		t.Error("the frame does not show the footer")
 	}
 }
@@ -289,7 +289,7 @@ func TestKeysSitOnTheWindowsLastRow(t *testing.T) {
 	withCardWidth(t, 0)
 	for _, size := range []struct{ width, height int }{{120, 80}, {60, 90}, {200, 60}} {
 		m := model{width: size.width, height: size.height, schedule: collectionSchedule{hasSnapshot: true}}
-		view := m.View()
+		view := m.View().Content
 		lines := strings.Split(view, "\n")
 		if len(lines) != size.height {
 			t.Errorf("%dx%d: %d rows, want %d", size.width, size.height, len(lines), size.height)
@@ -307,7 +307,7 @@ func TestKeysSitOnTheWindowsLastRow(t *testing.T) {
 	}
 	// A window too short for the cards shows its message, with no keys.
 	short := model{width: 120, height: 5, schedule: collectionSchedule{hasSnapshot: true}}
-	if lipgloss.Height(short.View()) != 5 {
+	if lipgloss.Height(short.View().Content) != 5 {
 		t.Error("a short window's frame isn't the window's height")
 	}
 }

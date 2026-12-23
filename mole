@@ -76,11 +76,20 @@ MOLE_CLI_DEBUG=false
 
 mole_collect_cli_args() {
     local arg
+    local end_of_options=false
 
     MOLE_CLI_ARGS=()
     MOLE_CLI_DEBUG=false
     for arg in "$@"; do
+        if [[ "$end_of_options" == "true" ]]; then
+            MOLE_CLI_ARGS+=("$arg")
+            continue
+        fi
         case "$arg" in
+            --)
+                end_of_options=true
+                MOLE_CLI_ARGS+=("$arg")
+                ;;
             --debug)
                 MOLE_CLI_DEBUG=true
                 ;;
@@ -91,20 +100,62 @@ mole_collect_cli_args() {
     done
 }
 
-mole_dispatch_history_early() {
+mole_dispatch_early() {
     [[ "${MOLE_TEST_MODE:-0}" == "1" && "${MOLE_SKIP_MAIN:-0}" == "1" ]] && return 0
 
-    mole_collect_cli_args "$@"
-    [[ "${MOLE_CLI_ARGS[0]:-}" == "history" ]] || return 0
-
-    [[ "$MOLE_CLI_DEBUG" == "true" ]] && export MO_DEBUG=1
-    if [[ "${#MOLE_CLI_ARGS[@]}" -gt 1 ]]; then
-        exec "$SCRIPT_DIR/bin/history.sh" "${MOLE_CLI_ARGS[@]:1}"
+    if [[ $# -eq 2 && "$1" == "completion" && "${MO_DEBUG:-0}" != "1" ]]; then
+        case "$2" in
+            bash | zsh | fish) exec "$SCRIPT_DIR/bin/completion.sh" "$2" ;;
+        esac
     fi
-    exec "$SCRIPT_DIR/bin/history.sh"
+
+    mole_collect_cli_args "$@"
+    local cmd="${MOLE_CLI_ARGS[0]:-}"
+    case "$cmd" in
+        "history")
+            [[ "$MOLE_CLI_DEBUG" == "true" ]] && export MO_DEBUG=1
+            if [[ "${#MOLE_CLI_ARGS[@]}" -gt 1 ]]; then
+                exec "$SCRIPT_DIR/bin/history.sh" "${MOLE_CLI_ARGS[@]:1}"
+            fi
+            exec "$SCRIPT_DIR/bin/history.sh"
+            ;;
+        "analyze" | "analyse" | "status")
+            local early_bin="$SCRIPT_DIR/bin/analyze-go"
+            [[ "$cmd" == "status" ]] && early_bin="$SCRIPT_DIR/bin/status-go"
+            [[ -x "$early_bin" ]] || return 0
+            local direct_exec=false
+            if [[ ! -t 0 || ! -t 1 || ! -t 2 ]]; then
+                direct_exec=true
+            elif [[ "${#MOLE_CLI_ARGS[@]}" -gt 1 ]]; then
+                local arg
+                for arg in "${MOLE_CLI_ARGS[@]:1}"; do
+                    case "$arg" in
+                        --)
+                            break
+                            ;;
+                        --json | -json | --json=* | -json=* | --ndjson | --watch | -watch | --watch=* | -watch=* | --help | -h | --version | -V | --list | --list=*)
+                            direct_exec=true
+                            break
+                            ;;
+                    esac
+                done
+            fi
+            [[ "$direct_exec" == "true" ]] || return 0
+            [[ "$MOLE_CLI_DEBUG" == "true" ]] && export MO_DEBUG=1
+            # Preserve the base.sh PATH invariant for fast-dispatched Go binaries
+            # without sourcing common.sh or spawning a subprocess.
+            case ":${PATH:-}:" in *:/usr/sbin:*) ;; *) PATH="${PATH:+$PATH:}/usr/sbin" ;; esac
+            case ":$PATH:" in *:/sbin:*) ;; *) PATH="$PATH:/sbin" ;; esac
+            export PATH
+            if [[ "${#MOLE_CLI_ARGS[@]}" -gt 1 ]]; then
+                exec "$early_bin" "${MOLE_CLI_ARGS[@]:1}"
+            fi
+            exec "$early_bin"
+            ;;
+    esac
 }
 
-mole_dispatch_history_early "$@"
+mole_dispatch_early "$@"
 
 source "$SCRIPT_DIR/lib/core/common.sh"
 source "$SCRIPT_DIR/lib/core/commands.sh"
@@ -112,7 +163,7 @@ source "$SCRIPT_DIR/lib/core/commands.sh"
 trap cleanup_temp_files EXIT INT TERM
 
 # Version and update helpers
-VERSION="1.72.0"
+VERSION="1.78.0"
 MOLE_TAGLINE="Deep clean and optimize your Mac."
 
 is_touchid_configured() {
@@ -173,15 +224,15 @@ show_main_menu() {
     # glimwell: no blank line above the banner, to leave room for the list.
     local line=""
 
-    while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$banner" | while IFS= read -r line || [[ -n "$line" ]]; do
         printf '\r\033[2K%s\n' "$line"
-    done <<< "$banner"
+    done
 
     if [[ -n "$update_message" ]]; then
         update_message="$(_main_menu_update_notice "$update_message")"
-        while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '%s\n' "$update_message" | while IFS= read -r line || [[ -n "$line" ]]; do
             printf '\r\033[2K%s\n' "$line"
-        done <<< "$update_message"
+        done
     fi
 
     # glimwell: the list draws the line under the banner itself, holding
@@ -222,6 +273,7 @@ interactive_main_menu() {
         # glimwell: back to the terminal as it was before the menu.
         glimwell_menu_leave_screen
         show_cursor
+        mole_report_program_status clear
         exit 0
     }
 
@@ -235,6 +287,10 @@ interactive_main_menu() {
     glimwell_menu_enter_screen
     hide_cursor
     glimwell_load_menu_items
+    # OSC 7501 (#2072): idle while the menu waits, cleared when it is left. A
+    # launched command reports working, then idle again when it returns
+    # (glimwell_run_and_return).
+    mole_report_program_status idle
 
     while true; do
         update_message="$(read_update_message_cache "$msg_cache")"
@@ -282,14 +338,31 @@ interactive_main_menu() {
             "TOUCHID")
                 glimwell_menu_leave_screen # glimwell
                 show_cursor
+                mole_report_program_status working
                 exec "$SCRIPT_DIR/bin/touchid.sh"
                 ;;
             "UPDATE")
                 [[ "${MAIN_MENU_SHOW_UPDATE:-false}" == "true" ]] || continue
                 glimwell_menu_leave_screen # glimwell
                 show_cursor
+                mole_report_program_status working
                 clear
-                update_mole
+                # Run the nightly update the notice offers, since a plain update
+                # moves a nightly install to stable. The notice cache is shared by
+                # every copy under this HOME and Homebrew has no nightly update,
+                # so this copy's own receipt, not the default one another install
+                # may have written, must say nightly too.
+                local own_receipt="${MOLE_CONFIG_DIR:-${SCRIPT_DIR:-}}/install_channel"
+                local own_channel=""
+                if [[ "${MAIN_MENU_UPDATE_MESSAGE:-}" == *"mo update --nightly"* && -f "$own_receipt" ]]; then
+                    own_channel=$(LC_ALL=C sed -n 's/^CHANNEL=\(.*\)$/\1/p' "$own_receipt" 2> /dev/null |
+                        head -1) || own_channel=""
+                fi
+                if [[ "$own_channel" == "nightly" ]] && ! is_homebrew_install; then
+                    update_mole false true
+                else
+                    update_mole
+                fi
                 exit 0
                 ;;
             "QUIT") cleanup_and_exit ;;

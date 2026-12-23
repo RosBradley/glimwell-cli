@@ -18,7 +18,7 @@ For every persisted derivation, identify:
 
 A TTL proves only that an entry is not too old. It never proves completeness. `pkg_receipt_nonstandard_app_paths --require-complete` once accepted an hour-old receipt cache as proof no sibling install existed. Rechecking cached paths could remove stale entries but could not discover a newly installed owner. The fix keyed completeness to a fingerprint of `pkgutil --pkgs`, so new evidence invalidates the entry (`b4f00651`).
 
-When a caller uses cached data to authorize deletion, either bypass the cache or bind it to a fingerprint of all evidence whose appearance would change the verdict.
+When a caller uses cached data to authorize deletion, either bypass the cache or bind it to a fingerprint of all evidence whose appearance would change the verdict. Derived overview sizes also need explicit invalidation on sibling refreshes (for example, invalidating cached Old Downloads size whenever Downloads refreshes, `cd9d6876`).
 
 ## 9. Two paths compute one number differently
 
@@ -34,10 +34,16 @@ Accounting rules:
 - Normal clean summaries omit per-item timeout counts, retry instructions, and environment-variable tuning advice. Keep those details in operation logs and `--debug`; mark an incompletely measured amount in place. Command-level cancellation and required-step failures still need visible status.
 - Large candidate fast paths may skip precise per-item sizing only when the output says the total is partial or not scanned.
 - Hardlinks are counted according to one named policy across subtree and summary paths.
+- Overlapping rows in JSON or overview summaries are deduplicated so the same bytes are counted once, never twice.
 
 `tests/clean_core.bats` contains the preview-versus-summary pattern. Sub-megabyte rounding to zero and per-link hardlink counting belong to this family too.
 
 A section that prints its own result row adds it with `mole_add_cleaned_row <count> <kb>` in `lib/core/file_ops.sh`, which adds the item count, the KB, and one category and treats non-numeric input as zero. Do not write `files_cleaned`, `total_size_cleaned`, or `total_items` directly outside the summary reset and the dry-run ledger render, and never merge the three intentional `start_section` implementations to get there.
+
+Cases behind the core sizing rules (`.claude/rules/core.md`):
+
+- An unlabeled `safe_find_delete` sweep added its matches to the preview's Potential space while the real run removed them uncounted: the Cursor Agent worker logs, 61 MB on the maintainer's Mac, 2026-11-23. The fifth-argument row label fixed it.
+- Before cleanup sizing kept readable-file totals, six unavailable simulators holding 7.73GB were counted as 0 and the run printed `At least`, which read as a timeout that never happened. Only a real timeout marks a total partial now.
 
 ## 10. Silence is read as a freeze
 

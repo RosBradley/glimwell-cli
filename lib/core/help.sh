@@ -54,10 +54,11 @@ show_touchid_help() {
 }
 
 show_uninstall_help() {
-    echo "Usage: glimwell uninstall [OPTIONS] [APP_NAME ...]"
+    echo "Usage: glimwell uninstall [OPTIONS] [APP_NAME | APP_PATH ...]"
     echo ""
     echo "Interactively remove applications and their leftover files."
-    echo "Optionally specify one or more app names to uninstall directly."
+    echo "Optionally specify one or more app names to uninstall directly, or an"
+    echo "app path such as /Applications/Slack.app when two apps share a name."
     echo "For leftovers from apps that are already gone, use glimwell clean."
     echo ""
     echo "Examples:"
@@ -72,7 +73,8 @@ show_uninstall_help() {
     echo "  --list            List installed apps with the exact name glimwell uninstall accepts"
     echo "  --dry-run         Preview app uninstallation without making changes"
     echo "  --permanent       Bypass macOS Trash and rm -rf immediately"
-    echo "  --with-data       Start with personal data selected; press D to keep any"
+    echo "  --with-data       Start with all personal data selected; press D to keep any"
+    echo "  --keep-data       Start with no personal data selected; press D to choose"
     echo "  --whitelist       Not supported for uninstall (use clean/optimize)"
     echo "  --debug           Show detailed operation logs"
     echo "  -h, --help        Show this help message"

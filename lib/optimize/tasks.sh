@@ -53,7 +53,7 @@ opt_existing_path_size_kb() {
     local size_kb=0
     local size_rc=0
     size_kb=$(get_path_size_kb "$path" 2> /dev/null) || size_rc=$?
-    mole_rc_timeout_or_signal "$size_rc" && return "$size_rc"
+    mole_rc_signal "$size_rc" && return "$size_rc"
     [[ $size_rc -eq 0 ]] || size_kb=0
     opt_numeric_kb "$size_kb"
 }
@@ -89,7 +89,7 @@ needs_permissions_repair() {
 }
 
 is_ac_power() {
-    pmset -g batt 2> /dev/null | grep -q "AC Power"
+    pmset -g batt 2> /dev/null | grep "AC Power" > /dev/null
 }
 
 # Return 0 when a VPN is active, 1 when probes completed without finding one,
@@ -126,7 +126,7 @@ has_active_vpn_interface() {
     if [[ $scutil_status -ne 0 ]]; then
         return 2
     fi
-    if echo "$scutil_output" | grep -Eq '^\* \(Connected\)'; then
+    if grep -Eq '^\* \(Connected\)' <<< "$scutil_output"; then
         return 0
     fi
 
@@ -253,7 +253,7 @@ opt_cache_refresh() {
         local size_kb=0
         local size_rc=0
         size_kb=$(opt_existing_path_size_kb "$target_path") || size_rc=$?
-        mole_rc_timeout_or_signal "$size_rc" && return "$size_rc"
+        mole_rc_signal "$size_rc" && return "$size_rc"
         [[ $size_rc -eq 0 ]] || size_kb=0
         removable_targets+=("$target_path")
         removable_sizes+=("$size_kb")
@@ -341,7 +341,8 @@ opt_saved_state_cleanup() {
             > "$scan_file" 2> /dev/null || scan_rc=$?
         if [[ $scan_rc -ne 0 ]]; then
             : > "$scan_file" || true
-            mole_rc_timeout_or_signal "$scan_rc" && return "$scan_rc"
+            # A scan timeout fails only this task; a signal still cancels.
+            mole_rc_signal "$scan_rc" && return "$scan_rc"
             echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to scan old saved states"
             scan_failed=1
         fi
@@ -393,12 +394,16 @@ opt_fix_broken_configs() {
     fi
 
     local broken_prefs=""
-    local prefs_partial=0
-    broken_prefs=$(fix_broken_preferences) || prefs_partial=1
+    local prefs_rc=0
+    broken_prefs=$(fix_broken_preferences) || prefs_rc=$?
     broken_prefs=${broken_prefs:-0}
 
     if [[ "$spinner_started" == "true" ]]; then
         stop_inline_spinner
+    fi
+
+    if mole_rc_signal "$prefs_rc"; then
+        return "$prefs_rc"
     fi
 
     if [[ "${MO_DEBUG:-}" == "1" ]]; then
@@ -406,6 +411,14 @@ opt_fix_broken_configs() {
     fi
 
     export OPTIMIZE_CONFIGS_REPAIRED="${broken_prefs}"
+    if [[ $prefs_rc -eq 2 ]]; then
+        echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to validate preference files"
+        optimize_task_result_from_counts "$broken_prefs" 1
+        return 0
+    fi
+
+    local prefs_partial=0
+    [[ $prefs_rc -eq 0 ]] || prefs_partial=1
     if [[ $broken_prefs -gt 0 ]]; then
         if [[ $prefs_partial -ne 0 ]]; then
             echo -e "  ${YELLOW}${ICON_WARNING}${NC} Preference scan hit its time budget, repaired ${broken_prefs:-0} so far"
@@ -696,7 +709,7 @@ opt_sqlite_vacuum() {
             else
                 skipped_display="unknown size"
             fi
-            echo -e "  ${GRAY}${ICON_SUBLIST}${NC} ${skipped_path/#$HOME/~} · ${skipped_display}"
+            echo -e "  ${GRAY}${ICON_SUBLIST}${NC} $(mole_tilde_path "$skipped_path") · ${skipped_display}"
         done
     fi
 
@@ -887,13 +900,13 @@ opt_spotlight_index_optimize() {
         return 0
     fi
 
-    if echo "$spotlight_status" | grep -qi "Indexing disabled"; then
+    if grep -qi "Indexing disabled" <<< "$spotlight_status"; then
         echo -e "  ${GRAY}${ICON_EMPTY}${NC} Spotlight indexing is disabled"
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_SKIPPED"
         return 0
     fi
 
-    if echo "$spotlight_status" | grep -qi "Indexing enabled" && ! echo "$spotlight_status" | grep -qi "Indexing and searching disabled"; then
+    if grep -qi "Indexing enabled" <<< "$spotlight_status" && ! grep -qi "Indexing and searching disabled" <<< "$spotlight_status"; then
         # A rebuild is only offered on AC power, so skip the speed probe on
         # battery instead of measuring a result that would be discarded.
         if ! is_ac_power; then
@@ -996,7 +1009,7 @@ opt_prune_spotlight_orphan_rules() {
 
     # Parse one complete immutable snapshot before resolving any apps. An
     # indexed read failure against the live file is not an end-of-array marker.
-    local snapshot="" count="" entry="" i=0
+    local snapshot="" array_xml="" count="" entry="" i=0
     local -a rules=() keep=() removed=()
     if ! snapshot=$(/usr/bin/plutil -convert xml1 -o - "$plist" 2> /dev/null) ||
         ! count=$(printf '%s' "$snapshot" | /usr/bin/plutil -extract EnabledPreferenceRules raw -expect array -o - - 2> /dev/null) ||
@@ -1005,20 +1018,64 @@ opt_prune_spotlight_orphan_rules() {
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_FAILED"
         return 0
     fi
-    for ((i = 0; i < count; i++)); do
-        # The sentinel preserves trailing newlines in a stored string.
-        if ! entry=$(
-            printf '%s' "$snapshot" | /usr/bin/plutil -extract "EnabledPreferenceRules.$i" raw -expect string -o - - 2> /dev/null || exit $?
-            printf '\001'
-        ); then
-            echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to inspect Spotlight search rules"
-            optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_FAILED"
-            return 0
+    # Stream root EnabledPreferenceRules string items via NUL-delimited process
+    # substitution ($(...) strips NUL bytes in Bash), falling back to indexed
+    # plutil on extraction failure or non-string entries.
+    if [[ $count -gt 0 ]] && [[ -x /usr/bin/perl ]] &&
+        array_xml=$(printf '%s' "$snapshot" | /usr/bin/plutil -extract EnabledPreferenceRules xml1 -expect array -o - - 2> /dev/null); then
+        while IFS= read -r -d '' entry; do
+            rules+=("$entry")
+        done < <(
+            # shellcheck disable=SC2016 # Perl expands its own variables inside single quotes.
+            printf '%s' "$array_xml" | /usr/bin/perl -0777 -ne '
+                my $unescape = sub {
+                    my ($s) = @_;
+                    $s =~ s/&lt;/</g;
+                    $s =~ s/&gt;/>/g;
+                    $s =~ s/&quot;/"/g;
+                    $s =~ s/&apos;/\x27/g;
+                    $s =~ s/&#(\d+);/chr($1)/ge;
+                    $s =~ s/&#x([0-9a-fA-F]+);/chr(hex($1))/ge;
+                    $s =~ s/&amp;/&/g;
+                    return $s;
+                };
+                if (m{<plist\b[^>]*>\s*<array>(.*)</array>\s*</plist>}s) {
+                    my $body = $1;
+                    my $rest = $body;
+                    $rest =~ s{<string>(?:(?!</string>).)*</string>|<string\s*/>}{}gs;
+                    if ($rest !~ /\S/) {
+                        my @items;
+                        while ($body =~ m{<string>((?:(?!</string>).)*)</string>|<string\s*/>}gs) {
+                            push @items, defined $1 ? $unescape->($1) : "";
+                        }
+                        if (@items == '"$count"' && !grep { /\0|\n/ } @items) {
+                            print join("\0", @items), "\0";
+                        }
+                    }
+                }
+            ' 2> /dev/null
+        )
+        if [[ ${#rules[@]} -ne $count ]]; then
+            rules=()
         fi
-        entry="${entry%$'\001'}"
-        entry="${entry%$'\n'}" # plutil's terminating newline, not string content.
-        rules+=("$entry")
-    done
+    fi
+
+    if [[ $count -gt 0 && ${#rules[@]} -ne $count ]]; then
+        for ((i = 0; i < count; i++)); do
+            # The sentinel preserves trailing newlines in a stored string.
+            if ! entry=$(
+                printf '%s' "$snapshot" | /usr/bin/plutil -extract "EnabledPreferenceRules.$i" raw -expect string -o - - 2> /dev/null || exit $?
+                printf '\001'
+            ); then
+                echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to inspect Spotlight search rules"
+                optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_FAILED"
+                return 0
+            fi
+            entry="${entry%$'\001'}"
+            entry="${entry%$'\n'}" # plutil's terminating newline, not string content.
+            rules+=("$entry")
+        done
+    fi
     for entry in "${rules[@]+"${rules[@]}"}"; do
         case "$entry" in
             # Never touch system or Apple rules (e.g. System.iphoneApps); these
@@ -1242,6 +1299,7 @@ opt_launch_agents_cleanup() {
     fi
 
     local broken_count=0
+    local timed_out_count=0
 
     for plist in "$agents_dir"/*.plist; do
         [[ -f "$plist" ]] || continue
@@ -1251,13 +1309,21 @@ opt_launch_agents_cleanup() {
         binary=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
             /usr/libexec/PlistBuddy -c "Print :Program" \
             "$plist" 2> /dev/null) || plist_rc=$?
-        mole_rc_timeout_or_signal "$plist_rc" && return "$plist_rc"
+        mole_rc_signal "$plist_rc" && return "$plist_rc"
+        if mole_rc_timeout "$plist_rc"; then
+            timed_out_count=$((timed_out_count + 1))
+            continue
+        fi
         if [[ -z "$binary" ]]; then
             plist_rc=0
             binary=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
                 /usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" \
                 "$plist" 2> /dev/null) || plist_rc=$?
-            mole_rc_timeout_or_signal "$plist_rc" && return "$plist_rc"
+            mole_rc_signal "$plist_rc" && return "$plist_rc"
+            if mole_rc_timeout "$plist_rc"; then
+                timed_out_count=$((timed_out_count + 1))
+                continue
+            fi
         fi
 
         # Only an absolute path that is genuinely missing counts as broken.
@@ -1271,23 +1337,31 @@ opt_launch_agents_cleanup() {
             label=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
                 /usr/libexec/PlistBuddy -c "Print :Label" \
                 "$plist" 2> /dev/null) || plist_rc=$?
-            mole_rc_timeout_or_signal "$plist_rc" && return "$plist_rc"
+            mole_rc_signal "$plist_rc" && return "$plist_rc"
             [[ -n "$label" ]] || label="$(basename "$plist" .plist)"
             # Label and Program come from a third-party plist, so escape
             # sequences in them must not reach the terminal.
             printf '  %b %s\n' "${YELLOW}${ICON_WARNING}${NC}" \
-                "Launch Agent $(mole_terminal_safe_text "$label"): program missing at $(mole_terminal_safe_text "${binary/#$HOME/~}")"
+                "Launch Agent $(mole_terminal_safe_text "$label"): program missing at $(mole_terminal_safe_text "$(mole_tilde_path "$binary")")"
             broken_count=$((broken_count + 1))
         fi
     done
 
-    if [[ $broken_count -eq 0 ]]; then
+    # A plist that could not be read in time is unknown: it is never called
+    # healthy, and the task counts as failed in the summary line.
+    if [[ $broken_count -eq 0 && $timed_out_count -eq 0 ]]; then
         opt_msg "Launch Agents all healthy"
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_UNCHANGED"
         return 0
     fi
 
-    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $broken_count Launch Agent(s) point at a missing program · left in ~/Library/LaunchAgents"
+    if [[ $broken_count -gt 0 ]]; then
+        echo -e "  ${YELLOW}${ICON_WARNING}${NC} $broken_count Launch Agent(s) point at a missing program · left in ~/Library/LaunchAgents"
+    fi
+    if [[ $timed_out_count -gt 0 ]]; then
+        optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_FAILED"
+        return 0
+    fi
     optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_ATTENTION"
 }
 
@@ -1355,6 +1429,7 @@ opt_shared_file_list_repair() {
 
     local repaired=0
     local scan_failed=0
+    local lint_failed=0
     local remove_failed=0
     local scan_file=""
     if ! scan_file=$(mktemp_file "optimize-shared-file-lists"); then
@@ -1371,33 +1446,69 @@ opt_shared_file_list_repair() {
         > "$scan_file" 2> "${scan_err_file:-/dev/null}" || scan_rc=$?
     if [[ $scan_rc -ne 0 ]]; then
         : > "$scan_file" || true
-        mole_rc_timeout_or_signal "$scan_rc" && return "$scan_rc"
-        # Permission-only errors make the scan unavailable. Mixed errors or
-        # an unreadable diagnostic keep the ordinary failed outcome.
-        local permission_only=false
-        if [[ -n "$scan_err_file" && -s "$scan_err_file" ]]; then
-            local permission_pattern='(Permission denied|Operation not permitted)( \(os error [0-9]+\))?\.?$'
-            local permission_scan_rc=0
-            grep -Ev -e "$permission_pattern" -e '^$' "$scan_err_file" \
-                > /dev/null || permission_scan_rc=$?
-            if [[ $permission_scan_rc -eq 1 ]] &&
-                grep -Eq "$permission_pattern" "$scan_err_file"; then
-                permission_only=true
+        # A scan timeout fails only this task; a signal still cancels.
+        mole_rc_signal "$scan_rc" && return "$scan_rc"
+        if mole_rc_timeout "$scan_rc"; then
+            echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to scan shared file lists"
+            scan_failed=1
+        else
+            # Permission-only errors make the scan unavailable. Mixed errors or
+            # an unreadable diagnostic keep the ordinary failed outcome.
+            local permission_only=false
+            if [[ -n "$scan_err_file" && -s "$scan_err_file" ]]; then
+                local permission_pattern='(Permission denied|Operation not permitted)( \(os error [0-9]+\))?\.?$'
+                local permission_scan_rc=0
+                grep -Ev -e "$permission_pattern" -e '^$' "$scan_err_file" \
+                    > /dev/null || permission_scan_rc=$?
+                if [[ $permission_scan_rc -eq 1 ]] &&
+                    grep -Eq "$permission_pattern" "$scan_err_file"; then
+                    permission_only=true
+                fi
             fi
+            if [[ "$permission_only" == "true" ]]; then
+                echo -e "  ${GRAY}-${NC} Shared file lists not readable (check directory permissions and Full Disk Access)"
+                optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_UNAVAILABLE"
+                return 0
+            fi
+            echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to scan shared file lists"
+            scan_failed=1
         fi
-        if [[ "$permission_only" == "true" ]]; then
-            echo -e "  ${GRAY}-${NC} Shared file lists not readable (check directory permissions and Full Disk Access)"
-            optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_UNAVAILABLE"
-            return 0
-        fi
-        echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to scan shared file lists"
-        scan_failed=1
     fi
     while IFS= read -r -d '' sfl_file; do
         [[ -f "$sfl_file" ]] || continue
         # Skip recent-documents list (user data, not a cache)
         [[ "$sfl_file" == *"ApplicationRecentDocuments"* ]] && continue
-        if ! plutil -lint "$sfl_file" > /dev/null 2>&1; then
+        # An unreadable shared file list is unknown, never corrupt.
+        if [[ ! -r "$sfl_file" ]]; then
+            debug_log "Kept unreadable shared file list: $sfl_file"
+            if declare -f log_operation > /dev/null 2>&1; then
+                log_operation "optimize" "SKIPPED" "$sfl_file" "unreadable shared file list"
+            fi
+            continue
+        fi
+        if declare -f is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$sfl_file"; then
+            continue
+        fi
+        local lint_rc=0
+        if declare -f _mole_plutil_lint > /dev/null 2>&1; then
+            _mole_plutil_lint "$sfl_file" > /dev/null 2>&1 || lint_rc=$?
+        else
+            /usr/bin/plutil -lint "$sfl_file" > /dev/null 2>&1 || lint_rc=$?
+        fi
+        if mole_rc_signal "$lint_rc"; then
+            return "$lint_rc"
+        fi
+        # plutil -lint exits 1 for an invalid plist; any other nonzero status
+        # leaves the file unknown rather than corrupt (#2585).
+        if [[ $lint_rc -eq 1 ]]; then
+            # A corrupt protected list stays, and is never counted as healthy.
+            if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$sfl_file"; then
+                if declare -f log_operation > /dev/null 2>&1; then
+                    log_operation "optimize" "SKIPPED" "$sfl_file" "protected shared file list"
+                fi
+                remove_failed=$((remove_failed + 1))
+                continue
+            fi
             local remove_rc=0
             if [[ "${MOLE_DRY_RUN:-0}" != "1" ]]; then
                 safe_remove "$sfl_file" true > /dev/null 2>&1 || remove_rc=$?
@@ -1409,18 +1520,27 @@ opt_shared_file_list_repair() {
             else
                 remove_failed=$((remove_failed + 1))
             fi
+        elif [[ $lint_rc -ne 0 ]]; then
+            debug_log "Kept shared file list after plutil lint failure (exit $lint_rc): $sfl_file"
+            if declare -f log_operation > /dev/null 2>&1; then
+                log_operation "optimize" "SKIPPED" "$sfl_file" "plutil lint failed"
+            fi
+            lint_failed=$((lint_failed + 1))
         fi
     done < "$scan_file"
 
     if [[ $repaired -gt 0 ]]; then
         opt_msg "Repaired $repaired corrupted shared file list(s)"
-    elif [[ $scan_failed -eq 0 && $remove_failed -eq 0 ]]; then
+    elif [[ $scan_failed -eq 0 && $lint_failed -eq 0 && $remove_failed -eq 0 ]]; then
         opt_msg "Shared file lists all healthy"
+    fi
+    if [[ $lint_failed -gt 0 ]]; then
+        echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to validate $lint_failed shared file list(s)"
     fi
     if [[ $remove_failed -gt 0 ]]; then
         echo -e "  ${YELLOW}${ICON_WARNING}${NC} Failed to repair $remove_failed corrupted shared file list(s)"
     fi
-    optimize_task_result_from_counts "$repaired" "$((scan_failed + remove_failed))"
+    optimize_task_result_from_counts "$repaired" "$((scan_failed + lint_failed + remove_failed))"
 }
 
 # Resolve the live Notification Center SQLite database.
@@ -1475,8 +1595,10 @@ opt_notification_cleanup() {
     if [[ "${MOLE_DRY_RUN:-0}" != "1" ]]; then
         if command -v sqlite3 > /dev/null 2>&1; then
             local sql_ok=0
+            # delivered_date is a Cocoa timestamp (seconds since 2001-01-01),
+            # so a Unix cutoff is about 31 years too late and matches every row.
             sqlite3 "$nc_db" \
-                "DELETE FROM record WHERE delivered_date < strftime('%s','now','-30 days'); VACUUM;" \
+                "DELETE FROM record WHERE delivered_date < strftime('%s','now','-30 days') - strftime('%s','2001-01-01'); VACUUM;" \
                 2> /dev/null || sql_ok=$?
             if [[ $sql_ok -eq 0 ]]; then
                 # Let launchd signal its own service instance, never every process with this name.
@@ -1531,10 +1653,10 @@ opt_disk_verify() {
     elif [[ $verify_status -ne 0 ]]; then
         echo -e "  ${YELLOW}${ICON_WARNING}${NC} Disk verification failed (exit=$verify_status)"
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_FAILED"
-    elif echo "$output" | grep -qi "appears to be OK\|volume appears to be ok"; then
+    elif grep -qi "appears to be OK\|volume appears to be ok" <<< "$output"; then
         opt_msg "Disk filesystem verified OK"
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_UNCHANGED"
-    elif echo "$output" | grep -qi "error\|corrupt\|invalid"; then
+    elif grep -qi "error\|corrupt\|invalid" <<< "$output"; then
         echo -e "  ${YELLOW}${ICON_WARNING}${NC} Disk issues detected · run: sudo diskutil repairVolume /"
         optimize_task_result "$MOLE_OPTIMIZE_OUTCOME_ATTENTION"
     else
@@ -1697,25 +1819,132 @@ _login_item_build_metadata_inventory() {
     # the caller discards the entire partial record stream on any failure.
     # shellcheck disable=SC2016 # The child expands its own positional data.
     run_with_timeout "$probe_timeout" /bin/bash --noprofile --norc -c '
-        while IFS= read -r -d "" app_path; do
-            info="$app_path/Contents/Info.plist"
-            state=ready
-            display_name=""
-            bundle_name=""
-            executable=""
-            if [[ ! -f "$info" ]]; then
-                state=missing
-            elif [[ ! -r "$info" ]]; then
-                state=unreadable
-            elif ! /usr/bin/plutil -lint "$info" > /dev/null 2>&1; then
-                state=invalid
-            else
-                display_name=$(/usr/bin/plutil -extract CFBundleDisplayName raw "$info" 2> /dev/null || true)
-                bundle_name=$(/usr/bin/plutil -extract CFBundleName raw "$info" 2> /dev/null || true)
-                executable=$(/usr/bin/plutil -extract CFBundleExecutable raw "$info" 2> /dev/null || true)
+        _set_extracted() {
+            case "$1" in
+                _disp) _disp[$2]="$3" ;;
+                _bname) _bname[$2]="$3" ;;
+                _exec) _exec[$2]="$3" ;;
+            esac
+        }
+
+        _batch_extract_key() {
+            local key="$1" dest_var="$2" start=$3 count=$4
+            ((count > 0)) || return 0
+            local -a slice=()
+            local i
+            for ((i = start; i < start + count; i++)); do
+                slice+=("${_ready_infos[$i]}")
+            done
+            local raw="" rc=0
+            raw=$(/usr/bin/plutil -extract "$key" raw "${slice[@]}" 2> /dev/null) || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                local -a vals=()
+                local v valid=true
+                while IFS= read -r v || [[ -n "$v" ]]; do
+                    [[ -n "$v" ]] || { valid=false; break; }
+                    vals+=("$v")
+                done <<< "$raw"
+                if [[ "$valid" == true && ${#vals[@]} -eq $count ]]; then
+                    for ((i = 0; i < count; i++)); do
+                        _set_extracted "$dest_var" "$((start + i))" "${vals[$i]}"
+                    done
+                    return 0
+                fi
             fi
-            printf "%s\0%s\0%s\0%s\0%s\0" \
-                "$app_path" "$state" "$display_name" "$bundle_name" "$executable"
+            # DisplayName is usually absent; one failed batch is enough to
+            # justify per-file extraction instead of bisecting to leaves.
+            if [[ "$key" != "CFBundleDisplayName" ]] && ((count >= 4)); then
+                local half=$((count / 2))
+                _batch_extract_key "$key" "$dest_var" "$start" "$half"
+                _batch_extract_key "$key" "$dest_var" "$((start + half))" "$((count - half))"
+                return 0
+            fi
+            for ((i = start; i < start + count; i++)); do
+                local single=""
+                single=$(/usr/bin/plutil -extract "$key" raw "${_ready_infos[$i]}" 2> /dev/null || true)
+                _set_extracted "$dest_var" "$i" "$single"
+            done
+        }
+
+        _apps=() _states=() _lint_infos=() _lint_indices=()
+        while IFS= read -r -d "" app_path; do
+            idx=${#_apps[@]}
+            _apps+=("$app_path")
+            info="$app_path/Contents/Info.plist"
+            if [[ ! -f "$info" ]]; then
+                _states+=("missing")
+            elif [[ ! -r "$info" ]]; then
+                _states+=("unreadable")
+            else
+                _states+=("pending")
+                _lint_infos+=("$info")
+                _lint_indices+=("$idx")
+            fi
+        done
+
+        _mark_range_mapped() {
+            local s=$1 c=$2
+            local -a sub=()
+            local k
+            for ((k = s; k < s + c; k++)); do sub+=("${_lint_infos[$k]}"); done
+            if /usr/bin/plutil -lint "${sub[@]}" > /dev/null 2>&1; then
+                for ((k = s; k < s + c; k++)); do _states[${_lint_indices[$k]}]=ready; done
+                return 0
+            fi
+            if ((c > 1)); then
+                local h=$((c / 2))
+                _mark_range_mapped "$s" "$h"
+                _mark_range_mapped "$((s + h))" "$((c - h))"
+                return 0
+            fi
+            _states[${_lint_indices[$s]}]=invalid
+        }
+
+        total_lint=${#_lint_infos[@]}
+        for ((pos = 0; pos < total_lint; pos += 32)); do
+            chunk=$((total_lint - pos))
+            ((chunk <= 32)) || chunk=32
+            # Map dense lint slice results back onto original app indices.
+            _mark_range_mapped "$pos" "$chunk"
+        done
+
+        _ready_infos=() _ready_slots=()
+        for ((idx = 0; idx < ${#_apps[@]}; idx++)); do
+            if [[ "${_states[$idx]}" == "ready" ]]; then
+                _ready_infos+=("${_apps[$idx]}/Contents/Info.plist")
+                _ready_slots+=("$idx")
+            fi
+        done
+
+        _disp=() _bname=() _exec=()
+        nready=${#_ready_infos[@]}
+        for ((idx = 0; idx < nready; idx++)); do
+            _disp+=("")
+            _bname+=("")
+            _exec+=("")
+        done
+        for ((pos = 0; pos < nready; pos += 32)); do
+            chunk=$((nready - pos))
+            ((chunk <= 32)) || chunk=32
+            _batch_extract_key CFBundleDisplayName _disp "$pos" "$chunk"
+            _batch_extract_key CFBundleName _bname "$pos" "$chunk"
+            _batch_extract_key CFBundleExecutable _exec "$pos" "$chunk"
+        done
+
+        _ready_rev=()
+        for ((r = 0; r < nready; r++)); do
+            _ready_rev[${_ready_slots[$r]}]=$r
+        done
+        for ((idx = 0; idx < ${#_apps[@]}; idx++)); do
+            st="${_states[$idx]}"
+            dn="" bn="" ex=""
+            if [[ "$st" == "ready" ]]; then
+                ri="${_ready_rev[$idx]}"
+                dn="${_disp[$ri]}"
+                bn="${_bname[$ri]}"
+                ex="${_exec[$ri]}"
+            fi
+            printf "%s\0%s\0%s\0%s\0%s\0" "${_apps[$idx]}" "$st" "$dn" "$bn" "$ex"
         done
     ' < "$app_scan_file" > "$metadata_file" 2> /dev/null || metadata_rc=$?
     if [[ $metadata_rc -ne 0 ]]; then
@@ -1921,11 +2150,21 @@ _login_item_app_exists() {
             return "$sudo_ready_rc"
         elif [[ $sudo_ready_rc -eq 0 ]]; then
             local btm_output=""
-            probe_timeout=$(_mole_timeout_with_deadline \
-                "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" "$deadline_seconds") || return $?
-            probe_rc=0
-            btm_output=$(run_with_timeout "$probe_timeout" \
-                sudo -n sfltool dumpbtm 2> /dev/null) || probe_rc=$?
+            if [[ "${_MOLE_LOGIN_ITEM_BTM_READY:-0}" == "1" ]]; then
+                probe_rc="${_MOLE_LOGIN_ITEM_BTM_RC:-0}"
+                btm_output="${_MOLE_LOGIN_ITEM_BTM_OUT:-}"
+            else
+                probe_timeout=$(_mole_timeout_with_deadline \
+                    "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" "$deadline_seconds") || return $?
+                probe_rc=0
+                btm_output=$(run_with_timeout "$probe_timeout" \
+                    sudo -n sfltool dumpbtm 2> /dev/null) || probe_rc=$?
+                if ! mole_rc_timeout_or_signal "$probe_rc"; then
+                    _MOLE_LOGIN_ITEM_BTM_READY=1
+                    _MOLE_LOGIN_ITEM_BTM_RC="$probe_rc"
+                    _MOLE_LOGIN_ITEM_BTM_OUT="$btm_output"
+                fi
+            fi
             if mole_rc_timeout_or_signal "$probe_rc"; then
                 return "$probe_rc"
             elif [[ $probe_rc -ne 0 ]]; then
@@ -2041,6 +2280,7 @@ opt_login_items_audit() {
         fi
     fi
 
+    local _MOLE_LOGIN_ITEM_BTM_READY=0 _MOLE_LOGIN_ITEM_BTM_RC=0 _MOLE_LOGIN_ITEM_BTM_OUT=""
     local broken=0
     local checked=0
     local audit_status=0

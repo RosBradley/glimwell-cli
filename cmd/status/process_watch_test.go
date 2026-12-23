@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +30,41 @@ func TestRunCmdForcesCLocale(t *testing.T) {
 	}
 }
 
+// In the C locale ps vis-encodes every byte above 0x7f of a process name, so
+// "睡眠" reached the Processes card as "M-gM^]M-!M-gM^\\240".
+func TestRunCmdKeepsNonASCIIProcessNamesFromPS(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("ps output format is darwin-specific")
+	}
+	t.Setenv("LC_ALL", "ru_RU.UTF-8")
+	t.Setenv("LC_NUMERIC", "ru_RU.UTF-8")
+	t.Setenv("LANG", "ru_RU.UTF-8")
+
+	child := exec.Command("/bin/sleep", "30")
+	child.Args[0] = "睡眠"
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := runCmd(ctx, "ps", "-co", "pid=,ppid=,state=,pcpu=,pmem=,rss=,comm=", "-p", strconv.Itoa(child.Process.Pid))
+	if err != nil {
+		t.Fatalf("ps error = %v", err)
+	}
+	procs, err := parseProcessOutputStrict(out)
+	if err != nil {
+		t.Fatalf("parse %q: %v", out, err)
+	}
+	if len(procs) != 1 || procs[0].Name != "睡眠" {
+		t.Fatalf("ps row = %q, parsed %+v; want the name 睡眠", out, procs)
+	}
+}
+
 func TestCollectProcessesUnderCommaLocale(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("ps output format is darwin-specific")
@@ -35,7 +72,7 @@ func TestCollectProcessesUnderCommaLocale(t *testing.T) {
 	t.Setenv("LC_ALL", "ru_RU.UTF-8")
 	t.Setenv("LC_NUMERIC", "ru_RU.UTF-8")
 
-	sample, err := collectProcesses()
+	sample, err := collectProcesses(processNameNeeds{top: topProcessLimit})
 	if err != nil {
 		t.Fatalf("collectProcesses() error = %v", err)
 	}
@@ -99,9 +136,9 @@ func TestCollectProcessesMarksFallbackParentAttributionIncomplete(t *testing.T) 
 		}, "\n"), nil
 	}
 
-	sample, err := collectProcesses()
+	sample, err := collectProcessesWithPS()
 	if err != nil {
-		t.Fatalf("collectProcesses() error = %v", err)
+		t.Fatalf("collectProcessesWithPS() error = %v", err)
 	}
 	if sample.parentsAvailable {
 		t.Fatal("ps aux fallback should not claim parent metadata")
@@ -283,6 +320,40 @@ func TestSummarizeZombiesCountsAndRanksKnownParents(t *testing.T) {
 	}
 }
 
+func TestSummarizeZombiesHealthySample(t *testing.T) {
+	processes := []ProcessInfo{{PID: 1, State: "S", Name: "parent"}}
+	count, parents, complete := summarizeZombies(processes, zombieParentLimit, true)
+	if count != 0 || parents == nil || len(parents) != 0 || !complete {
+		t.Fatalf("healthy sample = %d, %#v, %t; want zero, an empty parent list, and complete attribution",
+			count, parents, complete)
+	}
+}
+
+func BenchmarkSummarizeZombies(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		zombie bool
+	}{
+		{name: "healthy"},
+		{name: "one_attributed_zombie", zombie: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			processes := make([]ProcessInfo, 1000)
+			for i := range processes {
+				processes[i] = ProcessInfo{PID: i + 1, State: "S", Name: "worker"}
+			}
+			if tc.zombie {
+				processes[len(processes)-1].State = "Z"
+				processes[len(processes)-1].PPID = 1
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				summarizeZombies(processes, zombieParentLimit, true)
+			}
+		})
+	}
+}
+
 func TestTopProcessesSortsByCPU(t *testing.T) {
 	procs := []ProcessInfo{
 		{PID: 3, Name: "low", CPU: 20, Memory: 3},
@@ -363,6 +434,28 @@ func TestProcessWatcherResetsWhenUsageDrops(t *testing.T) {
 	}
 	if alerts := watcher.Update(base.Add(14*time.Minute), high); len(alerts) != 1 {
 		t.Fatalf("expected alert after second full window, got %+v", alerts)
+	}
+}
+
+// Update runs every second over every process. A sample where nothing is at
+// the threshold must leave no tracks and allocate nothing, and an empty alert
+// list must stay [] in JSON.
+func TestProcessWatcherKeepsNoStateBelowThreshold(t *testing.T) {
+	watcher := NewProcessWatcher(ProcessWatchOptions{Enabled: true, CPUThreshold: 100, Window: time.Minute})
+	idle := make([]ProcessInfo, 1000)
+	for i := range idle {
+		idle[i] = ProcessInfo{PID: i + 1, PPID: 1, Name: "idle", Command: "idle", CPU: float64(i % 90)}
+	}
+	now := time.Date(2026, 3, 19, 10, 0, 0, 0, time.UTC)
+	if allocs := testing.AllocsPerRun(20, func() { watcher.Update(now, idle) }); allocs != 0 {
+		t.Fatalf("Update over idle processes allocated %.0f times per run, want 0", allocs)
+	}
+	if len(watcher.tracks) != 0 {
+		t.Fatalf("watcher kept %d tracks for processes below the threshold", len(watcher.tracks))
+	}
+	encoded, err := json.Marshal(watcher.Update(now, idle))
+	if err != nil || string(encoded) != "[]" {
+		t.Fatalf("idle alerts encode as %s (%v), want []", encoded, err)
 	}
 }
 

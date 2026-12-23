@@ -65,7 +65,13 @@ export -f mole_source_installer
 # defines a shell function (functions win over PATH) or puts its own stub
 # directory earlier on PATH. Production code that calls an absolute path such
 # as /usr/bin/sudo bypasses these stubs by design.
-MOLE_TEST_UNSTUBBED_COMMANDS=(sudo osascript launchctl mdfind brew xcrun docker)
+MOLE_TEST_UNSTUBBED_COMMANDS=(sudo osascript launchctl mdfind brew xcrun docker lsof pip3 uv micromamba tmutil)
+
+# `micromamba shell init` exports where the binary and its root live. Mole
+# reads MAMBA_EXE to find micromamba, and micromamba honors the root, so a
+# test that inherited either would ask the host's micromamba about the host's
+# package caches. Tests that need micromamba set their own.
+unset MAMBA_EXE MAMBA_ROOT_PREFIX
 
 # Put an executable test double for <name> first on PATH for the rest of this
 # test, including `run env ... /bin/bash` children and `mole` subprocesses.
@@ -122,8 +128,8 @@ mole_test_install_unstubbed_path
 # are unaffected. Like the stubs above, this needs the file tmpdir.
 mole_test_isolate_account_home() {
 	[[ -n "${BATS_FILE_TMPDIR:-}" ]] || return 0
-	local account account_home=""
-	account="$(id -un 2> /dev/null)" || account=""
+	local account="${USER:-}" account_home=""
+	[[ -n "$account" ]] || account="$(id -un 2> /dev/null)" || account=""
 	if [[ "$account" =~ ^[A-Za-z0-9._-]+$ ]]; then
 		eval "account_home=~$account"
 	fi
@@ -136,7 +142,7 @@ mole_test_isolate_account_home() {
 			export GOCACHE="${GOCACHE:-$account_home/Library/Caches/go-build}"
 		fi
 		HOME="$BATS_FILE_TMPDIR/account-home"
-		mkdir -p "$HOME"
+		[[ -d "$HOME" ]] || mkdir -p "$HOME"
 		export HOME
 	fi
 }
@@ -150,7 +156,7 @@ mole_test_isolate_account_home
 mole_test_isolate_tmpdir() {
     [[ -n "${BATS_FILE_TMPDIR:-}" ]] || return 0
     TMPDIR="$BATS_FILE_TMPDIR/mole-tmp"
-    mkdir -p "$TMPDIR"
+    [[ -d "$TMPDIR" ]] || mkdir -p "$TMPDIR"
     export TMPDIR
     unset MOLE_RESOLVED_TMPDIR MOLE_TEMP_REGISTRY_FILE
 }

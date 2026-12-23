@@ -62,7 +62,7 @@ func TestAnalyzeFrameFillsTheWindowWithTheKeysOnTheLastRow(t *testing.T) {
 		{200, 60, 300}, // a long list: more than Mole's 30 rows show
 		{80, 24, 5},
 	} {
-		view := glimwellListModel(tc.width, tc.height, tc.entries).View()
+		view := glimwellListModel(tc.width, tc.height, tc.entries).View().Content
 		if analyzeTermWidth != 0 {
 			t.Fatalf("View left analyzeTermWidth = %d, want 0", analyzeTermWidth)
 		}

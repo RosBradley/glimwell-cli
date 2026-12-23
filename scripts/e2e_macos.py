@@ -325,25 +325,48 @@ def install(run):
     return f"installed {APP_PATH}, notarized, team {team.group(1) if team else 'unknown'}"
 
 
+def wait_for_fixture_traces(timeout):
+    """Wait for two matching nonempty inventories, bounded even if writes continue."""
+    deadline = time.monotonic() + timeout
+    previous = []
+    while True:
+        current = fixture_traces()
+        remaining = deadline - time.monotonic()
+        if current and current == previous:
+            return current
+        if remaining <= 0:
+            return []
+        previous = current
+        time.sleep(min(0.5, remaining))
+
+
 def launch(run):
     capture(["/usr/bin/open", "-g", str(APP_PATH)])
     deadline = time.monotonic() + 30
     while not fixture_pids():
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise StepFailed(f"{FIXTURE_APP} never started")
-        time.sleep(0.5)
-    time.sleep(10)
+        time.sleep(min(0.5, remaining))
+    # Some traces are only flushed on exit. Always stop the fixture first.
+    wait_for_fixture_traces(10)
     for pid in fixture_pids():
         os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + 15
     while fixture_pids():
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             for pid in fixture_pids():
                 os.kill(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 2
+            while fixture_pids():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StepFailed(f"{FIXTURE_APP} did not stop after SIGKILL")
+                time.sleep(min(0.5, remaining))
             break
-        time.sleep(0.5)
-    time.sleep(2)
-    run.leftovers = fixture_traces()
+        time.sleep(min(0.5, remaining))
+    run.leftovers = wait_for_fixture_traces(2)
     if not run.leftovers:
         raise StepFailed(f"{FIXTURE_APP} left nothing behind, so the uninstall has nothing to prove")
     return f"{len(run.leftovers)} leftovers: " + ", ".join(Path(p).name for p in run.leftovers)
@@ -360,14 +383,18 @@ def uninstall(run):
             term.wait_for_key_read()
             term.send(b"\x1b")
             raise StepFailed(f"preview matched {matched} apps or did not list {APP_PATH}; cancelled")
-        # Personal data is kept by default; review it and take all of it, the
-        # way a user removing an app for good would.
+        # Own-identifier personal data starts selected by default; open D to
+        # review it and only press A when any leftover rows remain unselected,
+        # since pressing A when already N/N selected toggles everything off.
         term.wait_for_key_read()
         mark = len(term.buf)
         term.send(b"d")
         term.expect(r"Q Cancel", 15, since=mark)
-        term.send(b"a", settle=0.3)
-        term.expect(r"(\d+)/\1 selected", 15, since=mark)
+        sel = term.expect(r"(\d+)/(\d+) selected", 15, since=mark)
+        if sel.group(1) != sel.group(2):
+            toggle_mark = len(term.buf)
+            term.send(b"a", settle=0.3)
+            term.expect(r"(\d+)/\1 selected", 15, since=toggle_mark)
         mark = len(term.buf)
         term.send(b"\r", settle=0.3)
         term.expect(r"ESC cancel:", 60, since=mark)
@@ -440,10 +467,14 @@ def analyze(run):
             term._pump(0.2)
             if "Scanning:" in plain(term.buf[mark:]):
                 quiet_since = time.monotonic()
+        # Bubble Tea v2 redraws only the cells that changed, so the filter text
+        # and its count never arrive as one line; the count after the typing
+        # is the signal, and the delete prompt below still names the target.
+        mark = len(term.buf)
         term.send(b"/")
         term.send(run.token.encode(), settle=0.5)
         term.send(b"\r")
-        term.expect(r"Filter: " + re.escape(run.token) + r"\s+\(1 matches\)", 15)
+        term.expect(r"\(1 matches\)", 15, since=mark)
         mark = len(term.buf)
         term.send(b"\x7f")
         confirm = term.expect(r"Move to Trash: ([^\n]*?), ", 15, since=mark).group(1)

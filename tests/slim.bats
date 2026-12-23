@@ -258,14 +258,14 @@ slim_env() {
 }
 
 @test "slim leaves out apps Gatekeeper already rejects but keeps unknown answers" {
-	mkdir -p "$APPS_ROOT/Notarized.app" "$APPS_ROOT/Unnotarized.app" "$APPS_ROOT/Offline.app"
+	mkdir -p "$APPS_ROOT/Notarized.app" "$APPS_ROOT/Unnotarized.app" "$APPS_ROOT/Offline.app" "$APPS_ROOT/Plain.app"
 	mole_test_fake_command spctl 'case "$*" in *Unnotarized.app) exit 3 ;; *Offline.app) exit 1 ;; esac; exit 0'
 
 	run slim_env /bin/bash -c '
 		source "$1"
 		slim_skip_reason() { :; }
 		slim_signing_team() { echo ABCDE12345; }
-		slim_plan_app() { echo 1; }
+		slim_plan_app() { [[ "$1" == *Plain.app ]] && echo 0 || echo 1; }
 		mole_deletion_identity() { echo id; }
 		collect_slim_candidates || exit 8
 		printf "%s\n" "${SLIM_APP_PATHS[@]}" | sort
@@ -455,7 +455,7 @@ PLIST
 	[ "$output" = $'c\tFrameworks/Nested.framework\nc\tHelpers/R&D tool\nh\tLibraries/libffmpeg.dylib\nh\tResources/empty' ]
 }
 
-@test "slim_skip_reason keeps App Store, Apple, Rosetta and symlinked apps out" {
+@test "slim_skip_reason keeps App Store, Apple, Rosetta, symlinked and path-protected apps out" {
 	local app
 	for app in Store Apple Rosetta Plain; do
 		mkdir -p "$APPS_ROOT/$app.app/Contents"
@@ -469,6 +469,7 @@ PLIST
 	plutil -insert CFBundleIdentifier -string com.example.rosetta "$APPS_ROOT/Rosetta.app/Contents/Info.plist"
 	plutil -create xml1 "$APPS_ROOT/Plain.app/Contents/Info.plist"
 	plutil -insert CFBundleIdentifier -string com.example.plain "$APPS_ROOT/Plain.app/Contents/Info.plist"
+	cp -R "$APPS_ROOT/Plain.app" "$APPS_ROOT/Keyboard Maestro.app"
 	ln -s "$APPS_ROOT/Plain.app" "$APPS_ROOT/Link.app"
 	local ls_dir="$HOME/Library/Preferences/com.apple.LaunchServices"
 	mkdir -p "$ls_dir"
@@ -490,7 +491,7 @@ PLIST
 
 	run slim_env /bin/bash -c '
 		source "$1"
-		for app in Store Apple Rosetta Link Plain; do
+		for app in Store Apple Rosetta Link "Keyboard Maestro" Plain; do
 			printf "%s=%s\n" "$app" "$(slim_skip_reason "$2/$app.app" false)"
 		done
 	' bash "$PROJECT_ROOT/bin/slim.sh" "$APPS_ROOT"
@@ -500,6 +501,7 @@ PLIST
 	[[ "$output" == *"Apple=Apple app"* ]] || return 1
 	[[ "$output" == *"Rosetta=set to open using Rosetta"* ]] || return 1
 	[[ "$output" == *"Link=symlink"* ]] || return 1
+	[[ "$output" == *"Keyboard Maestro=protected app"* ]] || { echo "$output"; return 1; }
 	[[ "$output" == *"Plain="$'\n'* || "$output" == *"Plain=" ]]
 }
 
@@ -543,6 +545,29 @@ PLIST
 	local trashed=("$TRASH_DIR"/Fixture.app.*)
 	[[ -d "${trashed[0]}" ]] || return 1
 	[[ "$(lipo -archs "${trashed[0]}/Contents/MacOS/Fixture")" == *x86_64* ]]
+}
+
+@test "slim plans and thins its scratch files when noclobber is inherited" {
+	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
+	local app
+	app=$(make_fixture_app)
+	mole_test_fake_command spctl 'exit 0'
+
+	run slim_env SHELLOPTS=noclobber MOLE_SLIM_TEST_HOST_ARM64=1 /bin/bash -c '
+		source "$1"
+		slim_signing_team() { echo ABCDE12345; }
+		slim_preflight || exit 9
+		collect_slim_candidates || exit 8
+		cut -f1 "${SLIM_APP_PLANS[0]}" | sort
+		slim_one_app 0 || exit 7
+		echo "slimmed=$total_slimmed failed=${SLIM_FAILED_REASONS[*]:-}"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Contents/Frameworks/libfixture.dylib"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"slimmed=1 failed="* ]] || { echo "$output"; return 1; }
+	[[ "$(lipo -archs "$app/Contents/MacOS/Fixture")" == "arm64" ]] || return 1
+	[[ "$(lipo -archs "$app/Contents/Frameworks/libfixture.dylib")" == "arm64" ]]
 }
 
 @test "slim keeps the original untouched when the copy fails Gatekeeper" {
@@ -709,6 +734,249 @@ exec /usr/bin/codesign \"\$@\""
 	[[ -d "$TRASH_DIR/original.app" ]]
 }
 
+@test "INT during swap logs REBUILT, closes the operations.log session, and exits 130" {
+	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
+	local app test_home="$BATS_TEST_TMPDIR/home-swap-int"
+	local log="$test_home/Library/Logs/mole/operations.log"
+	app=$(make_fixture_app)
+	mole_test_fake_command spctl 'exit 0'
+
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 MOLE_SLIM_TEST_HOST_ARM64=1 /bin/bash -c '
+		source "$1"
+		slim_signing_team() { echo ABCDE12345; }
+		mole_delete() { mv "$1" "$MOLE_TEST_TRASH_DIR/original.app" && kill -INT $$; }
+		slim_preflight || exit 9
+		collect_slim_candidates || exit 8
+		slim_start_operation_session
+		slim_one_app 0
+		echo "not interrupted"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+
+	[ "$status" -eq 130 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"not interrupted"* ]] || { echo "$output"; return 1; }
+	[[ -d "$app" ]] || return 1
+	[[ "$(lipo -archs "$app/Contents/MacOS/Fixture")" == "arm64" ]] || return 1
+	[[ -d "$TRASH_DIR/original.app" ]] || return 1
+	[ -f "$log" ] || { echo "missing operations.log"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	grep -Fq "REBUILT $app (removed Intel code," "$log" || { cat "$log"; return 1; }
+	grep -q '# ========== slim run=.* session ended at .*, 1 items,' "$log" || { cat "$log"; return 1; }
+	local rebuilt_line ended_line
+	rebuilt_line=$(grep -Fn "REBUILT $app" "$log" | cut -d: -f1)
+	ended_line=$(grep -Fn "session ended" "$log" | cut -d: -f1)
+	[ "$rebuilt_line" -lt "$ended_line" ] || { cat "$log"; return 1; }
+}
+
+@test "TERM during swap logs REBUILT, closes the operations.log session, and exits 143" {
+	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
+	local app test_home="$BATS_TEST_TMPDIR/home-swap-term"
+	local log="$test_home/Library/Logs/mole/operations.log"
+	app=$(make_fixture_app)
+	mole_test_fake_command spctl 'exit 0'
+
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 MOLE_SLIM_TEST_HOST_ARM64=1 /bin/bash -c '
+		source "$1"
+		slim_signing_team() { echo ABCDE12345; }
+		mole_delete() { mv "$1" "$MOLE_TEST_TRASH_DIR/original.app" && kill -TERM $$; }
+		slim_preflight || exit 9
+		collect_slim_candidates || exit 8
+		slim_start_operation_session
+		slim_one_app 0
+		echo "not interrupted"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+
+	[ "$status" -eq 143 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"not interrupted"* ]] || { echo "$output"; return 1; }
+	[[ -d "$app" ]] || return 1
+	[[ "$(lipo -archs "$app/Contents/MacOS/Fixture")" == "arm64" ]] || return 1
+	[[ -d "$TRASH_DIR/original.app" ]] || return 1
+	[ -f "$log" ] || { echo "missing operations.log"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	grep -Fq "REBUILT $app (removed Intel code," "$log" || { cat "$log"; return 1; }
+	grep -q '# ========== slim run=.* session ended at .*, 1 items,' "$log" || { cat "$log"; return 1; }
+	local rebuilt_line ended_line
+	rebuilt_line=$(grep -Fn "REBUILT $app" "$log" | cut -d: -f1)
+	ended_line=$(grep -Fn "session ended" "$log" | cut -d: -f1)
+	[ "$rebuilt_line" -lt "$ended_line" ] || { cat "$log"; return 1; }
+}
+
+@test "slim --help, dry-run, and inherited slim session env do not write spurious session markers" {
+	local test_home="$BATS_TEST_TMPDIR/home-no-session"
+	local log="$test_home/Library/Logs/mole/operations.log"
+
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 \
+		_MOLE_OPLOG_RUN_COMMAND=slim _MOLE_OPLOG_RUN_ID=parent-run-1 /bin/bash -c '
+		source "$1"
+		main --help
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[ ! -e "$log" ] || { cat "$log"; return 1; }
+
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 MOLE_SLIM_TEST_HOST_ARM64=1 \
+		_MOLE_OPLOG_RUN_COMMAND=slim _MOLE_OPLOG_RUN_ID=parent-run-2 /bin/bash -c '
+		source "$1"
+		main --dry-run
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[ ! -e "$log" ] || { cat "$log"; return 1; }
+
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 \
+		_MOLE_OPLOG_RUN_COMMAND=slim _MOLE_OPLOG_RUN_ID=parent-run-3 /bin/bash -c '
+		source "$1"
+		kill -TERM $$
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 143 ] || { echo "$output"; return 1; }
+	[ ! -e "$log" ] || { cat "$log"; return 1; }
+}
+
+@test "slim closes operations.log cleanly on normal exit and signals during session transitions or cleanup" {
+	local test_home="$BATS_TEST_TMPDIR/home-session-transitions"
+	local log="$test_home/Library/Logs/mole/operations.log"
+
+	# 1. Normal session start + end writes exactly one start and one end marker.
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 /bin/bash -c '
+		source "$1"
+		slim_start_operation_session
+		slim_end_operation_session
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[ -f "$log" ] || { echo "missing operations.log"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+
+	# 2. Signal during slim_start_operation_session still sets SLIM_SESSION_OPENED and closes on exit.
+	rm -f "$log"
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 /bin/bash -c '
+		source "$1"
+		append_log_lines() {
+			local path="$1"
+			shift
+			printf "%s\n" "$@" >> "$path"
+			kill -TERM $$
+		}
+		mkdir -p "$HOME/Library/Logs/mole"
+		slim_start_operation_session
+		echo "not interrupted"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 143 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"not interrupted"* ]] || { echo "$output"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+
+	# 3. Signal during slim_end_operation_session does not abort or duplicate session ended,
+	#    and traps are restored immediately afterward.
+	rm -f "$log"
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 /bin/bash -c '
+		source "$1"
+		slim_start_operation_session
+		append_log_line() {
+			local path="$1" line="$2"
+			printf "%s\n" "$line" >> "$path"
+			kill -INT $$
+		}
+		slim_end_operation_session
+		kill -INT $$
+		echo "not interrupted"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 130 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"not interrupted"* ]] || { echo "$output"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+
+	# 4. Second signal arriving mid-cleanup is ignored so session ended still completes.
+	rm -f "$log"
+	run slim_env HOME="$test_home" MO_NO_OPLOG=0 /bin/bash -c '
+		source "$1"
+		slim_start_operation_session
+		cleanup_temp_files() { kill -INT $$; }
+		kill -TERM $$
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+	[ "$status" -eq 143 ] || { echo "$output"; return 1; }
+	[ "$(grep -c 'session started' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+	[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { cat "$log"; return 1; }
+}
+
+@test "process-group INT and TERM during session close or cleanup keep start and end markers balanced" {
+	local fakebin="$BATS_TEST_TMPDIR/pg-fakebin"
+	mkdir -p "$fakebin"
+	cat > "$fakebin/date" << 'SCRIPT'
+#!/bin/sh
+if [ -f "$ARMED_FILE" ]; then
+	rm -f "$ARMED_FILE"
+	: > "$DATE_MARKER"
+	i=0
+	while [ ! -f "$SIGNAL_SENT" ] && [ "$i" -lt 100 ]; do
+		/bin/sleep 0.02
+		i=$((i + 1))
+	done
+fi
+exec /bin/date "$@"
+SCRIPT
+	chmod +x "$fakebin/date"
+
+	cat > "$fakebin/pg-child.sh" << 'SCRIPT'
+set -euo pipefail
+source "$SLIM_SH"
+slim_start_operation_session
+: > "$ARMED_FILE"
+if [[ "$PG_MODE" == "end" ]]; then
+	slim_end_operation_session
+else
+	kill -TERM $$
+fi
+SCRIPT
+
+	cat > "$fakebin/pg-driver.sh" << 'SCRIPT'
+set -euo pipefail
+set -m
+/bin/bash --noprofile --norc "$PG_CHILD" &
+pid=$!
+set +m
+for _ in $(seq 100); do
+	[[ -e "$DATE_MARKER" ]] && break
+	/bin/sleep 0.02
+done
+[[ -e "$DATE_MARKER" ]] || { echo "date stub was not reached"; exit 1; }
+kill -"$PG_SIG" -- -"$pid" 2> /dev/null || true
+/bin/sleep 0.05
+: > "$SIGNAL_SENT"
+rc=0
+wait "$pid" || rc=$?
+printf 'RC=%s\n' "$rc"
+SCRIPT
+
+	local mode sig test_home log
+	for mode in end cleanup; do
+		for sig in INT TERM; do
+			test_home="$BATS_TEST_TMPDIR/home-pg-${mode}-${sig}"
+			log="$test_home/Library/Logs/mole/operations.log"
+			mkdir -p "$test_home"
+			rm -f "$BATS_TEST_TMPDIR/armed" "$BATS_TEST_TMPDIR/date-marker" "$BATS_TEST_TMPDIR/signal-sent"
+
+			run slim_env HOME="$test_home" PATH="$fakebin:$PATH" MO_NO_OPLOG=0 \
+				SLIM_SH="$PROJECT_ROOT/bin/slim.sh" \
+				PG_CHILD="$fakebin/pg-child.sh" \
+				ARMED_FILE="$BATS_TEST_TMPDIR/armed" \
+				DATE_MARKER="$BATS_TEST_TMPDIR/date-marker" \
+				SIGNAL_SENT="$BATS_TEST_TMPDIR/signal-sent" \
+				PG_MODE="$mode" PG_SIG="$sig" \
+				/bin/bash --noprofile --norc "$fakebin/pg-driver.sh"
+
+			[ "$status" -eq 0 ] || { echo "mode=$mode sig=$sig $output"; return 1; }
+			if [[ "$mode" == "end" ]]; then
+				[[ "$output" == *"RC=0"* ]] || { echo "mode=$mode sig=$sig $output"; return 1; }
+			else
+				[[ "$output" == *"RC=143"* ]] || { echo "mode=$mode sig=$sig $output"; return 1; }
+			fi
+			[ -f "$log" ] || { echo "mode=$mode sig=$sig missing operations.log"; return 1; }
+			[ "$(grep -c 'session started' "$log")" -eq 1 ] || { echo "mode=$mode sig=$sig"; cat "$log"; return 1; }
+			[ "$(grep -c 'session ended' "$log")" -eq 1 ] || { echo "mode=$mode sig=$sig"; cat "$log"; return 1; }
+		done
+	done
+}
+
 @test "slim lists a running app but refuses it when slimming starts" {
 	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
 	local app
@@ -729,6 +997,36 @@ exec /usr/bin/codesign \"\$@\""
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"listed=1"* ]] || return 1
 	[[ "$output" == *"failed=Fixture (still running)"* ]] || return 1
+	[[ "$(lipo -archs "$app/Contents/MacOS/Fixture")" == *x86_64* ]] || return 1
+	[ -z "$(ls -A "$TRASH_DIR")" ]
+}
+
+@test "slim rereads Open using Rosetta when slimming starts, not the scan snapshot" {
+	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
+	local app
+	app=$(make_fixture_app)
+	mole_test_fake_command spctl 'exit 0'
+
+	run slim_env HOME="$BATS_TEST_TMPDIR/home-rosetta" MOLE_SLIM_TEST_HOST_ARM64=1 /bin/bash -c '
+		source "$1"
+		slim_signing_team() { echo ABCDE12345; }
+		slim_preflight || exit 9
+		collect_slim_candidates || exit 8
+		echo "listed=${#SLIM_APP_PATHS[@]}"
+		# The user ticks "Open using Rosetta" while the selector is open.
+		ls_dir="$HOME/Library/Preferences/com.apple.LaunchServices"
+		mkdir -p "$ls_dir"
+		plutil -create xml1 "$ls_dir/com.apple.LaunchServices.plist"
+		plutil -insert LSArchitecturesForX86_64 -dictionary "$ls_dir/com.apple.LaunchServices.plist"
+		plutil -insert LSArchitecturesForX86_64.com\\.example\\.molefixture -array "$ls_dir/com.apple.LaunchServices.plist"
+		slim_one_app 0 || exit 7
+		echo "slimmed=$total_slimmed failed=${SLIM_FAILED_NAMES[*]:-} (${SLIM_FAILED_REASONS[*]:-})"
+	' bash "$PROJECT_ROOT/bin/slim.sh"
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"listed=1"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"slimmed=0 "* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"failed=Fixture (set to open using Rosetta)"* ]] || { echo "$output"; return 1; }
 	[[ "$(lipo -archs "$app/Contents/MacOS/Fixture")" == *x86_64* ]] || return 1
 	[ -z "$(ls -A "$TRASH_DIR")" ]
 }
@@ -807,4 +1105,31 @@ exec /usr/bin/codesign \"\$@\""
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 	[ -L "$file.mole-slim" ]
 	[[ "$(lipo -archs "$file")" == arm64 ]]
+}
+
+@test "slim_plan_app prefilters non-fat assets before file and ignores Resources" {
+	[[ "$SLIM_HAVE_FAT_TOOLCHAIN" == "1" ]] || skip "needs clang and a developer directory"
+	local app file_log="$BATS_TEST_TMPDIR/file-calls"
+	app=$(make_fixture_app)
+	mkdir -p "$app/Contents/Resources"
+	printf 'plain asset text longer than 27 bytes for prefilter\n' > "$app/Contents/MacOS/readme.txt"
+	printf '\xca\xfe\xba\xbe\x00\x00\x00\x41%.0s' {1..8} > "$app/Contents/MacOS/Fake.class"
+	cp "$FIXTURE_BIN_DIR/fat-exe" "$app/Contents/Resources/UniversalRes"
+	: > "$file_log"
+
+	run slim_env /bin/bash -c '
+		source "$1"
+		file() {
+			printf "%s\n" "$*" >> "$3"
+			command file "$@"
+		}
+		plan=$(mktemp)
+		bytes=$(slim_plan_app "$2" "$plan")
+		printf "BYTES=%s\n" "$bytes"
+		cut -f1 "$plan" | sort
+	' bash "$PROJECT_ROOT/bin/slim.sh" "$app" "$file_log"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Contents/MacOS/Fixture"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"UniversalRes"* ]] || { echo "$output"; return 1; }
+	[[ "$(cat "$file_log")" != *"readme.txt"* ]] || { cat "$file_log"; return 1; }
 }

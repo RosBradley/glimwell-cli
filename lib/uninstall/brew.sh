@@ -22,11 +22,9 @@ resolve_path() {
         return 0
     fi
 
-    # Fallback: use cd -P to resolve directory, then append basename
-    local dir base
-    dir=$(cd -P "$(dirname "$p")" 2> /dev/null && pwd) || return 1
-    base=$(basename "$p")
-    echo "$dir/$base"
+    # Fallback when realpath is unavailable: follow symlink chains and resolve
+    # ancestor directories physically so symlink escapes cannot keep their link path.
+    _mole_resolve_physical_link_target "$p"
 }
 
 # Check if Homebrew is installed and accessible
@@ -115,9 +113,13 @@ _mole_brew_detection_list() {
 # tokens at a time instead of once per Homebrew app (0.1-1.4s each). Each
 # token's block is stored in its own file, so an ownership check for one cask
 # never reads another cask's output. A chunk whose output does not split into
-# exactly its tokens' blocks in request order, or that fails, leaves those
-# tokens to the per-token probe; a timed-out chunk marks its tokens unknown,
-# as a timed-out per-token probe would; a signal cancels the listing.
+# exactly its tokens' blocks in request order can be retried in smaller groups
+# within one inspection budget. A failed chunk leaves tokens to the per-token
+# probe; a signal cancels. A timed-out initial chunk marks its tokens unknown,
+# as a timed-out per-token probe would, which `--list` shows as no cask. The
+# uninstall scan passes --timeout-to-probe instead: there an unknown owner
+# aborts the whole batch, so a chunk that shared one budget across up to 16
+# casks leaves each token to its own bounded probe, as before the prefetch.
 # Candidates are the tokens the Caskroom-search and brew-list stages could
 # ask about, never a vendor or name guess beyond those stages.
 readonly MOLE_BREW_INFO_CHUNK_SIZE=16
@@ -126,8 +128,44 @@ _mole_brew_info_token_is_storable() {
     [[ "$1" =~ ^[a-z0-9][a-z0-9@._+-]*$ ]]
 }
 
+# Store only complete, request-ordered blocks.
+_mole_brew_store_info_chunk() {
+    local info_output="$1"
+    shift
+    local -a chunk=("$@")
+    local line
+    # Split on each requested token's own header, in request order.
+    local -a slices=()
+    local k=-1 n=${#chunk[@]} split_ok=true next
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ $((k + 1)) -lt $n ]]; then
+            next="${chunk[$((k + 1))]}"
+            if [[ "$line" == "==> $next: "* || "$line" == "==> $next ("* ]]; then
+                k=$((k + 1))
+                slices[k]=""
+            fi
+        fi
+        if [[ $k -lt 0 ]]; then
+            split_ok=false
+            break
+        fi
+        slices[k]+="$line"$'\n'
+    done <<< "$info_output"
+    [[ "$split_ok" == true && $((k + 1)) -eq $n ]] || return 2
+    k=0
+    while [[ $k -lt $n ]]; do
+        printf '%s' "${slices[$k]}" > "$_MOLE_BREW_BATCH_INFO_DIR/ok/${chunk[$k]}" || return 1
+        k=$((k + 1))
+    done
+}
+
 _mole_brew_prefetch_cask_info() {
     _MOLE_BREW_BATCH_INFO_READY=0
+    local mark_timeouts=true
+    if [[ "${1:-}" == "--timeout-to-probe" ]]; then
+        mark_timeouts=false
+        shift
+    fi
     [[ "${_MOLE_BREW_BATCH_LIST_READY:-0}" == 1 && "${_MOLE_BREW_BATCH_LIST_RC:-1}" -eq 0 ]] || return 0
     [[ -n "${_MOLE_BREW_BATCH_INFO_DIR:-}" && -d "$_MOLE_BREW_BATCH_INFO_DIR" ]] || return 0
     mkdir -p "$_MOLE_BREW_BATCH_INFO_DIR/ok" "$_MOLE_BREW_BATCH_INFO_DIR/timeout" || return 0
@@ -195,7 +233,7 @@ _mole_brew_prefetch_cask_info() {
     unset -f _mole_brew_add_info_candidate
 
     _MOLE_BREW_BATCH_INFO_READY=1
-    local start=0 total=${#candidates[@]}
+    local start=0 total=${#candidates[@]} split_deadline=""
     while [[ $start -lt $total ]]; do
         local -a chunk=("${candidates[@]:$start:$MOLE_BREW_INFO_CHUNK_SIZE}")
         start=$((start + MOLE_BREW_INFO_CHUNK_SIZE))
@@ -206,6 +244,7 @@ _mole_brew_prefetch_cask_info() {
         fi
         [[ $info_rc -lt 128 ]] || return "$info_rc"
         if mole_rc_timeout "$info_rc"; then
+            [[ "$mark_timeouts" == true ]] || continue
             for token in "${chunk[@]}"; do
                 : > "$_MOLE_BREW_BATCH_INFO_DIR/timeout/$token" || return 1
             done
@@ -213,28 +252,34 @@ _mole_brew_prefetch_cask_info() {
         fi
         [[ $info_rc -eq 0 ]] || continue
 
-        # Split on each requested token's own header, in request order.
-        local -a slices=()
-        local k=-1 n=${#chunk[@]} split_ok=true next
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ $((k + 1)) -lt $n ]]; then
-                next="${chunk[$((k + 1))]}"
-                if [[ "$line" == "==> $next: "* || "$line" == "==> $next ("* ]]; then
-                    k=$((k + 1))
-                    slices[k]=""
-                fi
+        local store_rc=0
+        _mole_brew_store_info_chunk "$info_output" "${chunk[@]}" || store_rc=$?
+        [[ $store_rc -ne 1 ]] || return 1
+        [[ $store_rc -eq 2 && ${#chunk[@]} -ge 8 ]] || continue
+        # The first optional retry starts one budget for the entire listing.
+        if [[ -z "$split_deadline" ]]; then
+            split_deadline=$((SECONDS + MOLE_TIMEOUT_BREW_INFO_SPLIT_SEC))
+            if [[ -n "${_MOLE_UNINSTALL_DISCOVERY_DEADLINE:-}" && $_MOLE_UNINSTALL_DISCOVERY_DEADLINE -lt $split_deadline ]]; then
+                split_deadline=$_MOLE_UNINSTALL_DISCOVERY_DEADLINE
             fi
-            if [[ $k -lt 0 ]]; then
-                split_ok=false
+        fi
+        local half=$((${#chunk[@]} / 2)) offset count
+        for offset in 0 "$half"; do
+            count=$half
+            [[ $offset -eq 0 ]] || count=$((${#chunk[@]} - half))
+            local -a part=("${chunk[@]:$offset:$count}")
+            duration=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_PKG_LIST_SEC" "$split_deadline") || break
+            info_rc=0
+            info_output=$(_mole_brew_probe "$duration" info --cask "${part[@]}" 2> /dev/null) || info_rc=$?
+            [[ $info_rc -lt 128 ]] || return "$info_rc"
+            if mole_rc_timeout "$info_rc"; then
+                split_deadline=$SECONDS
                 break
             fi
-            slices[k]+="$line"$'\n'
-        done <<< "$info_output"
-        [[ "$split_ok" == true && $((k + 1)) -eq $n ]] || continue
-        k=0
-        while [[ $k -lt $n ]]; do
-            printf '%s' "${slices[$k]}" > "$_MOLE_BREW_BATCH_INFO_DIR/ok/${chunk[$k]}" || return 1
-            k=$((k + 1))
+            [[ $info_rc -eq 0 ]] || continue
+            store_rc=0
+            _mole_brew_store_info_chunk "$info_output" "${part[@]}" || store_rc=$?
+            [[ $store_rc -ne 1 ]] || return 1
         done
     done
     return 0
@@ -252,6 +297,15 @@ _mole_brew_cask_info() {
             cat -- "$_MOLE_BREW_BATCH_INFO_DIR/ok/$token"
             return
         fi
+        # A token the prefetch could not store is asked about by both
+        # detection stages and by every app sharing its bundle name.
+        local info_output="" info_rc=0
+        info_output=$(_mole_brew_probe "$MOLE_TIMEOUT_PKG_LIST_SEC" info --cask "$token") || info_rc=$?
+        if [[ $info_rc -eq 0 && -d "$_MOLE_BREW_BATCH_INFO_DIR/ok" ]]; then
+            printf '%s\n' "$info_output" > "$_MOLE_BREW_BATCH_INFO_DIR/ok/$token" || true
+        fi
+        printf '%s\n' "$info_output"
+        return "$info_rc"
     fi
     _mole_brew_probe "$MOLE_TIMEOUT_PKG_LIST_SEC" info --cask "$token"
 }
@@ -289,13 +343,20 @@ _extract_cask_token_from_path() {
         *) return 1 ;;
     esac
 
+    # Reject any parent-directory traversal component (e.g. a raw symlink
+    # target escaping Caskroom via /../ after a valid-looking cask token).
+    case "/$path/" in
+        *"/../"*) return 1 ;;
+    esac
+
     # Extract token from path: /opt/homebrew/Caskroom/<token>/<version>/...
     local token
     token="${path#*/Caskroom/}" # Remove everything up to and including Caskroom/
     token="${token%%/*}"        # Take only the first path component
 
-    # Validate token looks like a valid cask name (lowercase alphanumeric with hyphens)
-    if [[ -n "$token" && "$token" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    # Validate token with the shared Homebrew cask token rules (allows
+    # versioned/channel tokens such as visual-studio-code@insiders).
+    if [[ -n "$token" ]] && _mole_brew_info_token_is_storable "$token"; then
         echo "$token"
         return 0
     fi
@@ -420,13 +481,71 @@ _detect_cask_via_caskroom_search() {
     return 1
 }
 
+# Resolve a symlink path to its physical target without requiring `realpath`.
+# Follows symlink chains (including dangling leaves) and physically resolves
+# the deepest existing or symlinked ancestor directory so a symlinked parent
+# inside Caskroom pointing outside cannot keep a Caskroom prefix.
+_mole_resolve_physical_link_target() {
+    local target="$1"
+    [[ -n "$target" ]] || return 1
+    [[ "$target" == /* ]] || target="${PWD%/}/$target"
+    local hops=0 probe suffix phys_dir resolved_link parent leaf
+    while [[ $hops -lt 40 ]]; do
+        if declare -F mole_resolve_link_chain > /dev/null 2>&1; then
+            target=$(mole_resolve_link_chain "$target" 2> /dev/null) || return 1
+        elif [[ -L "$target" ]]; then
+            target=$(readlink "$target" 2> /dev/null) || return 1
+        fi
+        [[ "$target" == /* ]] || return 1
+        [[ "$target" != "/" ]] && target="${target%/}"
+
+        probe="$target"
+        suffix=""
+        while [[ "$probe" != "/" && ! -e "$probe" && ! -L "$probe" ]]; do
+            suffix="${probe##*/}${suffix:+/$suffix}"
+            probe="${probe%/*}"
+            [[ -n "$probe" ]] || probe="/"
+        done
+
+        if [[ -L "$probe" ]]; then
+            hops=$((hops + 1))
+            if declare -F mole_resolve_link_chain > /dev/null 2>&1; then
+                resolved_link=$(mole_resolve_link_chain "$probe" 2> /dev/null) || return 1
+            else
+                return 1
+            fi
+            target="${resolved_link%/}${suffix:+/$suffix}"
+            continue
+        fi
+
+        if [[ -d "$probe" ]]; then
+            phys_dir=$(cd -P "$probe" 2> /dev/null && pwd -P) || return 1
+            target="${phys_dir%/}${suffix:+/$suffix}"
+            [[ -n "$target" ]] || target="/"
+            if [[ -L "$target" ]]; then
+                hops=$((hops + 1))
+                continue
+            fi
+        elif [[ -e "$probe" ]]; then
+            parent="${probe%/*}"
+            [[ -n "$parent" ]] || parent="/"
+            phys_dir=$(cd -P "$parent" 2> /dev/null && pwd -P) || return 1
+            leaf="${probe##*/}"
+            target="${phys_dir%/}/${leaf}${suffix:+/$suffix}"
+        fi
+        printf '%s\n' "$target"
+        return 0
+    done
+    return 1
+}
+
 # Stage 3: Check if app_path is a direct symlink to Caskroom
 _detect_cask_via_symlink_check() {
     local app_path="$1"
     [[ -L "$app_path" ]] || return 1
 
-    local target
-    target=$(readlink "$app_path" 2> /dev/null) || return 1
+    local target=""
+    target=$(_mole_resolve_physical_link_target "$app_path") || return 1
     [[ "$(basename "$target")" == "$(basename "$app_path")" ]] || return 1
     _extract_cask_token_from_path "$target"
 }
@@ -463,6 +582,33 @@ _detect_cask_via_brew_list() {
         echo "$cask_name"
         return 0
     fi
+    return 1
+}
+
+# Print the .app names installed cask $1 recorded in its Homebrew install
+# receipt. A token that is no installed cask prints nothing and costs no
+# brew call.
+brew_cask_token_app_names() {
+    local token="$1" room receipt count i j name
+    [[ "$token" =~ ^[a-z0-9][a-z0-9@._+-]*$ ]] || return 1
+    is_homebrew_available || return 1
+    while IFS= read -r room; do
+        [[ -n "$room" && -d "$room/$token" && ! -L "$room/$token" ]] || continue
+        receipt="$room/$token/.metadata/INSTALL_RECEIPT.json"
+        [[ -f "$receipt" && ! -L "$receipt" ]] || continue
+        count=$(plutil -extract uninstall_artifacts raw -o - "$receipt" 2> /dev/null) || continue
+        [[ "$count" =~ ^[0-9]+$ ]] || continue
+        i=0
+        while [[ $i -lt $count ]]; do
+            j=0
+            while name=$(plutil -extract "uninstall_artifacts.$i.app.$j" raw -o - "$receipt" 2> /dev/null); do
+                [[ -n "$name" ]] && printf '%s\n' "${name##*/}"
+                j=$((j + 1))
+            done
+            i=$((i + 1))
+        done
+        return 0
+    done < <(_mole_brew_caskroom_roots)
     return 1
 }
 

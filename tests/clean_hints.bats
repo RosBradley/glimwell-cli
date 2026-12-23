@@ -48,6 +48,81 @@ EOT1
     [[ "$output" != *"/bin"* ]]
 }
 
+@test "project artifact hints name a default root with its on-disk letter case" {
+    # With no purge_paths the hint walks the default roots, which list ~/Code;
+    # an on-disk ~/code must be shown as ~/code, as configured roots already are.
+    local fixture_home
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/hint-case"
+    mkdir -p "$fixture_home/code/proj/node_modules" "$fixture_home/.config/mole"
+    touch "$fixture_home/code/proj/package.json"
+    if [[ ! -d "$fixture_home/Code" ]]; then
+        skip "volume is case-sensitive"
+    fi
+
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+run_with_timeout() { shift; "$@"; }
+probe_project_artifact_hints
+printf 'examples=%s\n' "${PROJECT_ARTIFACT_HINT_EXAMPLES[*]}"
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+    [[ "$output" == *"code/proj/node_modules"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Code/proj"* ]] || { echo "$output"; return 1; }
+}
+
+@test "project artifact hints skip dataless directories at every depth (#2034)" {
+    local root="$HOME/Documents"
+    local offline_root="$HOME/OnlineOnly"
+    mkdir -p "$offline_root/target" "$root/OnlineOnly/target" \
+        "$root/workspace/OnlineOnly/target" "$root/workspace/Local Project/node_modules" \
+        "$root/workspace/build" "$root/workspace/dist"
+    touch "$offline_root/package.json" "$root/workspace/package.json"
+    ln -s "$root" "$HOME/Documents alias"
+    printf '%s\n' "$offline_root" "$HOME/Documents alias" > "$HOME/.config/mole/purge_paths"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+FIND_BSD=find
+run_with_timeout() { shift; "$@"; }
+cd() {
+    if [[ "$1" == "$HOME/OnlineOnly" ]]; then
+        : > "$HOME/entered-placeholder"
+    fi
+    builtin cd "$@"
+}
+# Use BSD find's actual expression and traversal. Ordinary fixtures cannot
+# carry the File Provider flag, so give the flag predicate fixture matches.
+find() {
+    local -a args=()
+    while [[ $# -gt 0 ]]; do
+        if [[ "$1" == "-flags" && "$2" == "+dataless" ]]; then
+            args+=(\( -name OnlineOnly -o -path "$HOME/Documents/workspace/build" \))
+            shift 2
+        else
+            args+=("$1")
+            shift
+        fi
+    done
+    /usr/bin/find "${args[@]}"
+}
+probe_project_artifact_hints
+printf 'count=%s\n' "$PROJECT_ARTIFACT_HINT_COUNT"
+printf 'skipped=%s\n' "$PROJECT_ARTIFACT_HINT_SCAN_SKIPPED"
+printf 'example=%s\n' "${PROJECT_ARTIFACT_HINT_EXAMPLES[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"count=2"$'\n'* ]] || { echo "$output"; return 1; }
+    [ ! -e "$HOME/entered-placeholder" ]
+    [[ "$output" == *"skipped=false"* ]] || return 1
+    [[ "$output" == *"example=~/Documents/workspace/dist"* ]] || return 1
+    [[ "$output" == *"example=~/Documents/workspace/Local Project/node_modules"* ]]
+}
+
 @test "show_project_artifact_hint_notice renders sampled summary" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOT2'
 set -euo pipefail
@@ -287,9 +362,12 @@ show_user_launch_agent_hint_notice
 EOT4
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Stale login item · ~/Library/LaunchAgents/com.example.stale.plist"* ]] || return 1
-    [[ "$output" == *"Missing app/helper target"* ]] || return 1
-    [[ "$output" == *"review before removing"* ]] || return 1
+    # One short row: what is wrong and the file to look at, not the long path
+    # of a program that is already gone.
+    local plain
+    plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
+    [ "$plain" = "  ⊙ Stale login item · program missing · ~/Library/LaunchAgents/com.example.stale.plist" ] || { echo "$output"; return 1; }
+    [[ "$output" != *"Missing.app"* ]] || { echo "$output"; return 1; }
 }
 
 @test "show_user_launch_agent_hint_notice trusts an existing executable Program target (#1262)" {
@@ -336,9 +414,9 @@ show_user_launch_agent_hint_notice
 EOT4A
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Stale login item · ~/Library/LaunchAgents/com.google.GoogleUpdater.wake.plist"* ]] || return 1
-    [[ "$output" == *"Program target is not executable"* ]] || return 1
-    [[ "$output" == *"Missing app/helper target"* ]] || return 1
+    [[ "$output" == *"Stale login item"*"~/Library/LaunchAgents/com.google.GoogleUpdater.wake.plist"* ]] || return 1
+    [[ "$output" == *"program not executable"* ]] || return 1
+    [[ "$output" == *"program missing"* ]] || return 1
 }
 
 @test "show_user_launch_agent_hint_notice gives Program precedence over ProgramArguments.0" {
@@ -370,8 +448,8 @@ show_user_launch_agent_hint_notice
 EOT4B
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Stale login item · ~/Library/LaunchAgents/com.example.program-precedence.plist"* ]] || return 1
-    [[ "$output" == *"Missing app/helper target"* ]] || return 1
+    [[ "$output" == *"Stale login item"*"~/Library/LaunchAgents/com.example.program-precedence.plist"* ]] || return 1
+    [[ "$output" == *"program missing"* ]] || return 1
 }
 
 @test "show_user_launch_agent_hint_notice skips custom shell wrappers" {
@@ -461,4 +539,191 @@ EOT7
     [[ "$output" == *"SPIN:Scanning project artifacts...
 PROBE
 SPIN-STOP"* ]]
+}
+
+@test "show_user_launch_agent_hint_notice parses LaunchAgent plist in a single plutil call" {
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/bin"
+    cat > "$HOME/bin/plutil" << 'WRAP'
+#!/usr/bin/env bash
+printf 'call\n' >> "$HOME/plutil-calls"
+exec /usr/bin/plutil "$@"
+WRAP
+    chmod +x "$HOME/bin/plutil"
+
+    cat > "$HOME/Library/LaunchAgents/com.example.missing-xml.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.missing-xml</string>
+<key>ProgramArguments</key><array><string>/Applications/Missing&amp;App.app/Contents/MacOS/Helper</string></array>
+<key>MachServices</key><dict><key>com.example.mach</key><true/></dict>
+<key>AssociatedBundleIdentifiers</key><array><string>com.example.missing</string></array>
+</dict></plist>
+PLIST
+
+    cat > "$HOME/Library/LaunchAgents/com.example.assoc-only.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.assoc-only</string>
+<key>AssociatedBundleIdentifiers</key><string>com.example.gone</string>
+</dict></plist>
+PLIST
+
+    run env HOME="$HOME" PATH="$HOME/bin:$PATH" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOT8'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
+note_activity() { :; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+hint_launch_agent_bundle_exists() { return 1; }
+show_user_launch_agent_hint_notice
+EOT8
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Missing&App.app/Contents/MacOS/Helper"* ]] || return 1
+    [[ "$output" == *"app missing, com.example.gone"* ]] || return 1
+    local calls
+    calls=$(wc -l < "$HOME/plutil-calls" | tr -d ' ')
+    [ "$calls" -le 2 ]
+}
+
+@test "hint_parse_launch_agent_plist handles nested dicts, self-closing tags, binary plists, and corrupt plists" {
+    mkdir -p "$HOME/plists"
+    cat > "$HOME/plists/nested.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.nested</string>
+<key>EnvironmentVariables</key><dict><key>Program</key><string>/Applications/Fake.app/Contents/MacOS/Fake</string></dict>
+<key>MachServices</key><dict/>
+<key>AssociatedBundleIdentifiers</key><array><string>com.example.real&amp;id</string></array>
+</dict></plist>
+PLIST
+    cp "$HOME/plists/nested.plist" "$HOME/plists/binary.plist"
+    /usr/bin/plutil -convert binary1 "$HOME/plists/binary.plist"
+    printf 'not a valid plist\n' > "$HOME/plists/corrupt.plist"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOT9'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+_hint_parse_launch_agent_plist "$HOME/plists/nested.plist"
+[[ -z "$_HINT_PLIST_PROGRAM" ]] || exit 1
+[[ "$_HINT_PLIST_HAS_MACH" == "1" ]] || exit 2
+[[ "$_HINT_PLIST_ASSOCIATED" == "com.example.real&id" ]] || exit 3
+
+_hint_parse_launch_agent_plist "$HOME/plists/binary.plist"
+[[ -z "$_HINT_PLIST_PROGRAM" ]] || exit 4
+[[ "$_HINT_PLIST_HAS_MACH" == "1" ]] || exit 5
+[[ "$_HINT_PLIST_ASSOCIATED" == "com.example.real&id" ]] || exit 6
+
+if _hint_parse_launch_agent_plist "$HOME/plists/corrupt.plist"; then exit 7; fi
+[[ -z "$_HINT_PLIST_PROGRAM" && "$_HINT_PLIST_HAS_MACH" == "0" && -z "$_HINT_PLIST_ASSOCIATED" ]] || exit 8
+EOT9
+
+    [ "$status" -eq 0 ]
+}
+
+@test "artifact review attempts at most three size probes even when they fail" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+hint_get_path_size_kb_with_timeout() {
+    printf '%s\n' probe >> "$HOME/probe-count"
+    return 1
+}
+PROJECT_ARTIFACT_HINT_COUNT=0
+PROJECT_ARTIFACT_HINT_EXAMPLES=()
+PROJECT_ARTIFACT_HINT_ESTIMATE_SAMPLES=0
+PROJECT_ARTIFACT_HINT_ESTIMATED_KB=0
+PROJECT_ARTIFACT_HINT_ESTIMATE_PARTIAL=false
+for n in 1 2 3 4 5; do record_project_artifact_hint "$HOME/project$n/dist"; done
+[[ "$PROJECT_ARTIFACT_HINT_COUNT" -eq 5 ]] || exit 1
+[[ "$(wc -l < "$HOME/probe-count" | tr -d ' ')" -eq 3 ]] || exit 1
+BASH
+    [ "$status" -eq 0 ]
+}
+
+@test "hint_get_path_size_kb_with_timeout parses du output without temp files or awk" {
+    local target="$HOME/hint-size-target"
+    mkdir -p "$target"
+    printf 'hello\n' > "$target/data.txt"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TARGET="$target" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+mktemp() { echo "UNEXPECTED_MKTEMP" >&2; return 99; }
+awk() { echo "UNEXPECTED_AWK" >&2; return 99; }
+
+size_kb=$(hint_get_path_size_kb_with_timeout "$TARGET" 2)
+[[ "$size_kb" =~ ^[0-9]+$ ]] || exit 1
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "probe_project_artifact_hints skips nested child listing when project has only artifact dirs" {
+    local root="$HOME/hints-only-artifacts"
+    mkdir -p "$root/proj-a/node_modules" "$root/proj-b/packages/dist"
+    printf '%s\n' "$root" > "$HOME/.config/mole/purge_paths"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" HINTS_ROOT="$root" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+calls_file="$HOME/child-calls.log"
+: > "$calls_file"
+hint_collect_child_dirs_with_timeout() {
+    printf '%s\n' "$1" >> "$calls_file"
+    local parent="$1" out="$2"
+    find "$parent" -mindepth 1 -maxdepth 1 -type d -print0 > "$out"
+}
+
+probe_project_artifact_hints
+[[ "$PROJECT_ARTIFACT_HINT_COUNT" -eq 2 ]] || exit 1
+calls=$(cat "$calls_file")
+[[ "$calls" != *"proj-a"* ]] || { echo "proj-a should skip nested find"; exit 2; }
+[[ "$calls" == *"proj-b"* ]] || { echo "proj-b should still scan packages"; exit 3; }
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "_hint_dir_has_non_artifact_child preserves dotglob, nullglob, and failglob (#2583)" {
+    local root="$HOME/hints-glob-options"
+    mkdir -p "$root/only-artifacts/.git" "$root/only-artifacts/node_modules" "$root/with-packages/packages"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" HINTS_ROOT="$root" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/hints.sh"
+
+export GLOBIGNORE='packages'
+shopt -u dotglob
+shopt -u nullglob
+shopt -s failglob
+
+rc=0
+_hint_dir_has_non_artifact_child "$HINTS_ROOT/with-packages" || rc=$?
+[[ $rc -eq 0 ]] || { echo "with-packages returned $rc"; exit 1; }
+if shopt -q dotglob; then echo "leaked dotglob with GLOBIGNORE"; exit 1; fi
+if shopt -q nullglob; then echo "leaked nullglob"; exit 1; fi
+shopt -q failglob || { echo "cleared failglob"; exit 1; }
+[[ "$GLOBIGNORE" == 'packages' ]] || { echo "changed GLOBIGNORE=$GLOBIGNORE"; exit 1; }
+
+unset GLOBIGNORE
+shopt -s dotglob
+shopt -s nullglob
+shopt -u failglob
+
+rc=0
+_hint_dir_has_non_artifact_child "$HINTS_ROOT/only-artifacts" || rc=$?
+[[ $rc -eq 1 ]] || { echo "only-artifacts returned $rc"; exit 1; }
+shopt -q dotglob || { echo "cleared dotglob"; exit 1; }
+shopt -q nullglob || { echo "cleared nullglob"; exit 1; }
+if shopt -q failglob; then echo "enabled failglob"; exit 1; fi
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

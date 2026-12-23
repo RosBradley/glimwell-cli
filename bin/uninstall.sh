@@ -12,16 +12,83 @@ if [[ "$EUID" -eq 0 ]]; then
     exit 1
 fi
 
-# Preserve user's locale for app display name lookup.
+# Preserve user's locale (including set-vs-unset state) for app display name
+# lookup and non-ASCII matching.
+readonly MOLE_UNINSTALL_USER_LC_ALL_SET="${LC_ALL+1}"
 readonly MOLE_UNINSTALL_USER_LC_ALL="${LC_ALL:-}"
+readonly MOLE_UNINSTALL_USER_LC_CTYPE_SET="${LC_CTYPE+1}"
+readonly MOLE_UNINSTALL_USER_LC_CTYPE="${LC_CTYPE:-}"
+readonly MOLE_UNINSTALL_USER_LANG_SET="${LANG+1}"
 readonly MOLE_UNINSTALL_USER_LANG="${LANG:-}"
 
 # Fix locale issues on non-English systems.
 export LC_ALL=C
 export LANG=C
 
+# Run a command with the user's original locale restored instead of Mole's
+# forced LC_ALL=C / LANG=C. When invoked outside bin/uninstall.sh (such as unit
+# tests extracting helpers without running startup), keep the ambient locale.
+uninstall_run_with_user_locale() {
+    if [[ "${MOLE_UNINSTALL_USER_LC_ALL_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_CTYPE_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LANG_SET+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_ALL+set}" == "set" || "${MOLE_UNINSTALL_USER_LC_CTYPE+set}" == "set" || "${MOLE_UNINSTALL_USER_LANG+set}" == "set" ]]; then
+        local old_lc_all_set="${LC_ALL+1}"
+        local old_lc_all="${LC_ALL:-}"
+        local old_lc_ctype_set="${LC_CTYPE+1}"
+        local old_lc_ctype="${LC_CTYPE:-}"
+        local old_lang_set="${LANG+1}"
+        local old_lang="${LANG:-}"
+
+        if [[ "${MOLE_UNINSTALL_USER_LC_ALL_SET:-}" == "1" ]]; then
+            export LC_ALL="${MOLE_UNINSTALL_USER_LC_ALL:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LC_ALL_SET+set}" && -n "${MOLE_UNINSTALL_USER_LC_ALL:-}" ]]; then
+            export LC_ALL="$MOLE_UNINSTALL_USER_LC_ALL"
+        else
+            unset LC_ALL
+        fi
+        if [[ "${MOLE_UNINSTALL_USER_LC_CTYPE_SET:-}" == "1" ]]; then
+            export LC_CTYPE="${MOLE_UNINSTALL_USER_LC_CTYPE:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LC_CTYPE_SET+set}" && -n "${MOLE_UNINSTALL_USER_LC_CTYPE:-}" ]]; then
+            export LC_CTYPE="$MOLE_UNINSTALL_USER_LC_CTYPE"
+        else
+            unset LC_CTYPE
+        fi
+        if [[ "${MOLE_UNINSTALL_USER_LANG_SET:-}" == "1" ]]; then
+            export LANG="${MOLE_UNINSTALL_USER_LANG:-}"
+        elif [[ -z "${MOLE_UNINSTALL_USER_LANG_SET+set}" && -n "${MOLE_UNINSTALL_USER_LANG:-}" ]]; then
+            export LANG="$MOLE_UNINSTALL_USER_LANG"
+        else
+            unset LANG
+        fi
+
+        local rc=0
+        "$@" || rc=$?
+
+        if [[ "$old_lc_all_set" == "1" ]]; then
+            export LC_ALL="$old_lc_all"
+        else
+            unset LC_ALL
+        fi
+        if [[ "$old_lc_ctype_set" == "1" ]]; then
+            export LC_CTYPE="$old_lc_ctype"
+        else
+            unset LC_CTYPE
+        fi
+        if [[ "$old_lang_set" == "1" ]]; then
+            export LANG="$old_lang"
+        else
+            unset LANG
+        fi
+        return "$rc"
+    else
+        "$@"
+    fi
+}
+
 # Load shared helpers.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+SCRIPT_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 source "$SCRIPT_DIR/../lib/core/common.sh"
 
 # Clean temp files on exit.
@@ -40,7 +107,7 @@ files_cleaned=0
 total_size_cleaned=0
 
 readonly MOLE_UNINSTALL_META_CACHE_DIR="$HOME/.cache/mole"
-readonly MOLE_UNINSTALL_META_CACHE_FILE="$MOLE_UNINSTALL_META_CACHE_DIR/uninstall_app_metadata_v5"
+readonly MOLE_UNINSTALL_META_CACHE_FILE="$MOLE_UNINSTALL_META_CACHE_DIR/uninstall_app_metadata_v6"
 readonly MOLE_UNINSTALL_META_CACHE_LOCK="${MOLE_UNINSTALL_META_CACHE_FILE}.lock"
 readonly MOLE_UNINSTALL_META_REFRESH_TTL=604800 # 7 days
 readonly MOLE_UNINSTALL_EPOCH_FLOOR=978307200
@@ -54,31 +121,91 @@ readonly MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC="${MOLE_UNINSTALL_INLINE_MD
 readonly MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC="${MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC:-2}"
 readonly MOLE_UNINSTALL_INLINE_DU_MAX_COLD_ROWS="${MOLE_UNINSTALL_INLINE_DU_MAX_COLD_ROWS:-20}"
 
-uninstall_normalize_size_display() {
-    local size="${1:-}"
-    local app_path="${2:-}"
+# Writes the size column text into the named variable. The app selector calls
+# this once per installed app, so it must not cost a subshell.
+uninstall_normalize_size_display_into() {
+    local __mole_out="$1"
+    local __mole_size="${2:-}"
+    local __mole_app_path="${3:-}"
 
-    if [[ -n "$app_path" ]] && uninstall_app_is_steam_launcher "$app_path"; then
-        echo "N/A (Steam-managed)"
+    if [[ -n "$__mole_app_path" ]] && uninstall_app_is_steam_launcher "$__mole_app_path"; then
+        printf -v "$__mole_out" '%s' "N/A (Steam-managed)"
         return 0
     fi
 
-    if [[ -z "$size" || "$size" == "0" || "$size" == "Unknown" ]]; then
-        echo "N/A"
+    if [[ -z "$__mole_size" || "$__mole_size" == "0" || "$__mole_size" == "Unknown" ]]; then
+        printf -v "$__mole_out" '%s' "N/A"
         return 0
     fi
-    echo "$size"
+    printf -v "$__mole_out" '%s' "$__mole_size"
 }
 
-uninstall_normalize_last_used_display() {
-    local last_used="${1:-}"
-    local display
-    display=$(format_last_used_summary "$last_used")
-    if [[ -z "$display" || "$display" == "Never" ]]; then
-        echo "Unknown"
-        return 0
+uninstall_normalize_size_display() {
+    local __mole_display=""
+    uninstall_normalize_size_display_into __mole_display "${1:-}" "${2:-}"
+    echo "$__mole_display"
+}
+
+# Batch-query kMDItemPhysicalSize for a slice of existing .app paths.
+# Writes one integer KB line per input path (0 for (null) or <=0) to out_file.
+# Returns 0 only when every path in every chunk aligned cleanly; propagates
+# signals (>=128); returns 1 on error/timeout/misalignment so callers fall back.
+_uninstall_batch_mdls_size_kb() {
+    local out_file="$1"
+    shift
+    : > "$out_file" || return 1
+    [[ $# -gt 0 ]] || return 0
+
+    local batch_timeout="2"
+    if [[ "${MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC:-}" == "0" ]]; then
+        batch_timeout="0"
     fi
-    echo "$display"
+
+    local -a all_paths=("$@")
+    local total=${#all_paths[@]} start=0 chunk_size=32
+    while ((start < total)); do
+        local -a chunk=("${all_paths[@]:$start:$chunk_size}")
+        local chunk_raw_file="${out_file}.raw"
+        local mdls_rc=0
+        run_with_timeout "$batch_timeout" mdls -name kMDItemPhysicalSize -raw -nullMarker "(null)" "${chunk[@]}" > "$chunk_raw_file" 2> /dev/null || mdls_rc=$?
+        if [[ $mdls_rc -ge 128 ]]; then
+            rm -f "$chunk_raw_file" # SAFE: exact scratch file created in this batch helper
+            return "$mdls_rc"
+        fi
+        if [[ $mdls_rc -ne 0 || ! -s "$chunk_raw_file" ]]; then
+            rm -f "$chunk_raw_file" # SAFE: exact scratch file created in this batch helper
+            return 1
+        fi
+
+        # Append one NUL so Bash 3.2 `read -r -d ''` reads every record including the last.
+        printf '\0' >> "$chunk_raw_file"
+        local -a chunk_kbs=()
+        local raw_val="" parse_failed=0
+        while IFS= read -r -d '' raw_val; do
+            raw_val="${raw_val%$'\n'}"
+            raw_val="${raw_val%$'\r'}"
+            if [[ "$raw_val" == "(null)" ]]; then
+                chunk_kbs+=("0")
+            elif [[ "$raw_val" =~ ^[0-9]+$ ]]; then
+                if [[ "$raw_val" -gt 0 ]]; then
+                    chunk_kbs+=("$(((raw_val + 1023) / 1024))")
+                else
+                    chunk_kbs+=("0")
+                fi
+            else
+                parse_failed=1
+                break
+            fi
+        done < "$chunk_raw_file"
+        rm -f "$chunk_raw_file" # SAFE: exact scratch file created in this batch helper
+
+        if [[ $parse_failed -ne 0 || ${#chunk_kbs[@]} -ne ${#chunk[@]} ]]; then
+            return 1
+        fi
+        printf '%s\n' "${chunk_kbs[@]}" >> "$out_file"
+        start=$((start + chunk_size))
+    done
+    return 0
 }
 
 uninstall_quick_app_size_kb() {
@@ -87,6 +214,13 @@ uninstall_quick_app_size_kb() {
         echo "0"
         return 0
     }
+
+    if [[ -n "${_MOLE_PREFETCHED_APP_SIZE_PATH:-}" && "$_MOLE_PREFETCHED_APP_SIZE_PATH" == "$app_path" ]]; then
+        local prefetched_kb="${_MOLE_PREFETCHED_APP_SIZE_KB:-0}"
+        [[ "$prefetched_kb" =~ ^[0-9]+$ ]] || prefetched_kb=0
+        printf '%s\n' "$prefetched_kb"
+        return 0
+    fi
 
     local physical_size
     physical_size=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC" mdls -name kMDItemPhysicalSize -raw "$app_path" 2> /dev/null || echo "")
@@ -127,9 +261,17 @@ uninstall_inline_du_size_kb() {
 # result (no `defaults`, or a fresh account with no array) simply skips the
 # localized lookup and leaves the bundle's unlocalized names in charge.
 mole_uninstall_preferred_languages() {
-    defaults read -g AppleLanguages 2> /dev/null |
-        sed -e 's/[()"]//g' -e 's/,//g' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
-        grep -v '^$'
+    local raw="" line=""
+    raw=$(defaults read -g AppleLanguages 2> /dev/null || true)
+    while IFS= read -r line; do
+        line="${line//(/}"
+        line="${line//)/}"
+        line="${line//\"/}"
+        line="${line//,/}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -n "$line" ]] && printf '%s\n' "$line"
+    done <<< "$raw"
 }
 
 # Directory names to try inside Contents/Resources for one BCP-47 tag, most
@@ -166,7 +308,11 @@ readonly MOLE_UNINSTALL_PREFERRED_LANGS="$(mole_uninstall_preferred_languages)"
 # Display names depend on the ordered language list. Keep the fingerprint in
 # each cache row so a language change invalidates only the derived name while
 # size and last-used metadata remain reusable.
-readonly MOLE_UNINSTALL_LANGUAGE_SIGNATURE="$(printf '%s' "$MOLE_UNINSTALL_PREFERRED_LANGS" | cksum | awk '{print $1 ":" $2}')"
+_mole_lang_crc=""
+_mole_lang_bytes=""
+read -r _mole_lang_crc _mole_lang_bytes _ < <(printf '%s' "$MOLE_UNINSTALL_PREFERRED_LANGS" | cksum)
+readonly MOLE_UNINSTALL_LANGUAGE_SIGNATURE="${_mole_lang_crc}:${_mole_lang_bytes}"
+unset _mole_lang_crc _mole_lang_bytes
 
 # The bundle's own name for a locale, read from the same InfoPlist.strings that
 # Finder consults. Prints nothing when the bundle does not localize the name,
@@ -182,32 +328,58 @@ _uninstall_localized_bundle_name() {
     local resources="$app_path/Contents/Resources"
     [[ -d "$resources" ]] || return 0
 
-    local dev_region=""
-    dev_region=$(plutil -extract CFBundleDevelopmentRegion raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
-    case "$dev_region" in
-        English) dev_region="en" ;;
-        Japanese) dev_region="ja" ;;
-        French) dev_region="fr" ;;
-        German) dev_region="de" ;;
-    esac
-    local dev_base="${dev_region%%-*}"
-
-    local lang candidate lproj=""
+    local dev_base="" dev_region_loaded=false
+    local lang candidate rest second script region lproj=""
+    local -a lang_candidates=()
     while IFS= read -r lang; do
         [[ -n "$lang" ]] || continue
-        while IFS= read -r candidate; do
+        local base="${lang%%-*}"
+        rest="${lang#"$base"}"
+        rest="${rest#-}"
+        script=""
+        region=""
+        if [[ -n "$rest" ]]; then
+            second="${rest%%-*}"
+            if [[ "$second" =~ ^[A-Z][a-z]{3}$ ]]; then
+                script="$second"
+                region="${rest#"$second"}"
+                region="${region#-}"
+            else
+                region="$second"
+            fi
+        fi
+        lang_candidates=("$lang" "${lang//-/_}")
+        [[ -n "$script" ]] && lang_candidates+=("${base}-${script}" "${base}_${script}")
+        [[ -n "$region" ]] && lang_candidates+=("${base}_${region}" "${base}-${region}")
+        lang_candidates+=("$base")
+        for candidate in "${lang_candidates[@]}"; do
             if [[ -d "$resources/$candidate.lproj" ]]; then
                 lproj="$resources/$candidate.lproj"
                 break
             fi
-        done < <(_uninstall_lproj_candidates "$lang")
+        done
         [[ -n "$lproj" ]] && break
 
         # Base.lproj carries the development region, so a bundle with only
-        # Base.lproj still counts as localized for that language.
-        if [[ -n "$dev_base" && "${lang%%-*}" == "$dev_base" && -d "$resources/Base.lproj" ]]; then
-            lproj="$resources/Base.lproj"
-            break
+        # Base.lproj still counts as localized for that language. Resolve
+        # CFBundleDevelopmentRegion lazily only when Base.lproj exists.
+        if [[ -d "$resources/Base.lproj" ]]; then
+            if [[ "$dev_region_loaded" == "false" ]]; then
+                local dev_region=""
+                dev_region=$(plutil -extract CFBundleDevelopmentRegion raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
+                case "$dev_region" in
+                    English) dev_region="en" ;;
+                    Japanese) dev_region="ja" ;;
+                    French) dev_region="fr" ;;
+                    German) dev_region="de" ;;
+                esac
+                dev_base="${dev_region%%-*}"
+                dev_region_loaded=true
+            fi
+            if [[ -n "$dev_base" && "$base" == "$dev_base" ]]; then
+                lproj="$resources/Base.lproj"
+                break
+            fi
         fi
     done <<< "$MOLE_UNINSTALL_PREFERRED_LANGS"
 
@@ -237,51 +409,49 @@ uninstall_resolve_display_name() {
         [[ -n "$playcover_name" && "$playcover_name" != "(null)" ]] && display_name="$playcover_name"
     elif [[ -f "$app_path/Contents/Info.plist" ]]; then
         # The bundle's own localized name is what Finder shows, so it wins and
-        # spares the mdls fork. mdls only ever reports the on-disk file name for
-        # an app bundle, which is exactly the unrecognizable string this avoids.
+        # spares the mdls and Info.plist plutil forks. mdls only ever reports
+        # the on-disk file name for an app bundle, which is exactly the
+        # unrecognizable string this avoids.
         local localized_name
         localized_name=$(_uninstall_localized_bundle_name "$app_path")
 
-        local md_display_name=""
-        if [[ -n "$localized_name" ]]; then
-            :
-        elif [[ -n "$MOLE_UNINSTALL_USER_LC_ALL" ]]; then
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" env LC_ALL="$MOLE_UNINSTALL_USER_LC_ALL" LANG="$MOLE_UNINSTALL_USER_LANG" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
-        elif [[ -n "$MOLE_UNINSTALL_USER_LANG" ]]; then
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" env LANG="$MOLE_UNINSTALL_USER_LANG" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
-        else
-            md_display_name=$(run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
-        fi
-
-        local bundle_display_name
-        bundle_display_name=$(plutil -extract CFBundleDisplayName raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
-        local bundle_name
-        bundle_name=$(plutil -extract CFBundleName raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
-
-        # A path, or a hidden bundle's own file name (.Aegis-backup-1.app),
-        # is never a display name; the bundle's plist names it instead. With
-        # Spotlight off mdls answers (null) and the plist already wins, so
-        # this keeps the name the same on both kinds of Mac (#1791).
-        if [[ "$md_display_name" == /* || "$md_display_name" == .* ]]; then
-            md_display_name=""
-        fi
-        md_display_name="${md_display_name//|/-}"
-        md_display_name="${md_display_name//[$'\t\r\n']/}"
-
-        bundle_display_name="${bundle_display_name//|/-}"
-        bundle_display_name="${bundle_display_name//[$'\t\r\n']/}"
-
-        bundle_name="${bundle_name//|/-}"
-        bundle_name="${bundle_name//[$'\t\r\n']/}"
-
         if [[ -n "$localized_name" ]]; then
             display_name="$localized_name"
-        elif [[ -n "$md_display_name" && "$md_display_name" != "(null)" && "$md_display_name" != "$app_name" ]]; then
-            display_name="$md_display_name"
-        elif [[ -n "$bundle_display_name" && "$bundle_display_name" != "(null)" ]]; then
-            display_name="$bundle_display_name"
-        elif [[ -n "$bundle_name" && "$bundle_name" != "(null)" ]]; then
-            display_name="$bundle_name"
+        else
+            local md_display_name=""
+            md_display_name=$(uninstall_run_with_user_locale run_with_timeout "$MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC" mdls -name kMDItemDisplayName -raw "$app_path" 2> /dev/null || echo "")
+
+            # A path, or a hidden bundle's own file name (.Aegis-backup-1.app),
+            # is never a display name; the bundle's plist names it instead. With
+            # Spotlight off mdls answers (null) and the plist already wins, so
+            # this keeps the name the same on both kinds of Mac (#1791).
+            if [[ "$md_display_name" == /* || "$md_display_name" == .* ]]; then
+                md_display_name=""
+            fi
+            md_display_name="${md_display_name//|/-}"
+            md_display_name="${md_display_name//[$'\t\r\n']/}"
+
+            if [[ -n "$md_display_name" && "$md_display_name" != "(null)" && "$md_display_name" != "$app_name" ]]; then
+                display_name="$md_display_name"
+            else
+                local bundle_display_name=""
+                bundle_display_name=$(plutil -extract CFBundleDisplayName raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
+                bundle_display_name="${bundle_display_name//|/-}"
+                bundle_display_name="${bundle_display_name//[$'\t\r\n']/}"
+
+                if [[ -n "$bundle_display_name" && "$bundle_display_name" != "(null)" ]]; then
+                    display_name="$bundle_display_name"
+                else
+                    local bundle_name=""
+                    bundle_name=$(plutil -extract CFBundleName raw "$app_path/Contents/Info.plist" 2> /dev/null || echo "")
+                    bundle_name="${bundle_name//|/-}"
+                    bundle_name="${bundle_name//[$'\t\r\n']/}"
+
+                    if [[ -n "$bundle_name" && "$bundle_name" != "(null)" ]]; then
+                        display_name="$bundle_name"
+                    fi
+                fi
+            fi
         fi
     fi
 
@@ -529,6 +699,19 @@ start_uninstall_metadata_refresh() {
 
 }
 
+# A mounted volume that holds another macOS installation (a second system on
+# the internal disk, a bootable external drive) keeps that system's apps, which
+# are not installed on the running Mac (#2139). The system volume carries
+# SystemVersion.plist and its data volume, where /Applications lives, the local
+# directory store. The sibling scan in lib/uninstall/batch.sh still reads these
+# volumes, so a same-bundle copy there keeps shared leftovers as before.
+uninstall_volume_holds_another_macos() {
+    local volume_root="$1"
+    [[ -e "$volume_root/System/Library/CoreServices/SystemVersion.plist" ]] && return 0
+    [[ -d "$volume_root/private/var/db/dslocal" ]] && return 0
+    return 1
+}
+
 uninstall_print_app_search_dirs() {
     local -a app_dirs=(
         "/Applications"
@@ -544,7 +727,7 @@ uninstall_print_app_search_dirs() {
     local nullglob_was_set=0
     shopt -q nullglob && nullglob_was_set=1
     shopt -s nullglob
-    for vol_app_dir in /Volumes/*/Applications; do
+    for vol_app_dir in "${_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT:-/Volumes}"/*/Applications; do
         [[ -d "$vol_app_dir" && -r "$vol_app_dir" ]] || continue
         if [[ -d "/Applications" && "$vol_app_dir" -ef "/Applications" ]]; then
             continue
@@ -552,6 +735,7 @@ uninstall_print_app_search_dirs() {
         if [[ -d "$HOME/Applications" && "$vol_app_dir" -ef "$HOME/Applications" ]]; then
             continue
         fi
+        uninstall_volume_holds_another_macos "${vol_app_dir%/Applications}" && continue
         app_dirs+=("$vol_app_dir")
     done
     if [[ $nullglob_was_set -eq 0 ]]; then
@@ -561,8 +745,39 @@ uninstall_print_app_search_dirs() {
     printf '%s\n' "${app_dirs[@]}"
 }
 
+# A link to a bundle that sits directly in a scanned app root lists the same
+# app twice, and uninstalling the link removes only the link.
+uninstall_symlink_target_is_listed() {
+    local target_parent="${1%/*}" app_dir
+    [[ -n "$target_parent" ]] || return 1
+    while IFS= read -r app_dir; do
+        [[ -n "$app_dir" && -d "$app_dir" ]] || continue
+        [[ "$target_parent" -ef "$app_dir" ]] && return 0
+    done < <(uninstall_print_app_search_dirs)
+    return 1
+}
+
+# Inventory rows are `|`-delimited lines read back with `IFS='|' read`, so a
+# path holding `|` or a newline cannot round-trip: its pieces land in other
+# fields, and a truncated prefix can name a real folder (`Group|One/Real.app`
+# was listed as an app at `Group`, a directory that is not one). Such a path is
+# not listed, which is what already happened to a bundle whose own file name
+# held the character. The discovery walk prints one path per line, so a path
+# with a newline reaches this check already cut in two; the `.app` suffix is
+# what rejects the front piece (`Group`), and the newline test covers a path
+# that arrives whole.
+uninstall_app_path_is_listable() {
+    local app_path="$1"
+    [[ "$app_path" == /*.[aA][pP][pP] && "$app_path" != *'|'* && "$app_path" != *$'\n'* ]]
+}
+
 uninstall_should_skip_app_path() {
     local app_path="$1"
+
+    if ! uninstall_app_path_is_listable "$app_path"; then
+        debug_log "Uninstall inventory skips a path its row format cannot carry: $(printf '%q' "$app_path")"
+        return 0
+    fi
 
     [[ -e "$app_path" ]] || return 0
 
@@ -594,6 +809,9 @@ uninstall_should_skip_app_path() {
                     return 0
                     ;;
             esac
+            if [[ -d "$resolved_target" ]] && uninstall_symlink_target_is_listed "$resolved_target"; then
+                return 0
+            fi
         fi
     fi
 
@@ -610,7 +828,11 @@ uninstall_resolve_bundle_id() {
     fallback_bundle_id="${fallback_bundle_id//|/-}"
     fallback_bundle_id="${fallback_bundle_id//[$'\t\r\n']/}"
 
-    if [[ -f "$plist" ]]; then
+    if [[ -n "${_MOLE_PREFETCHED_PLIST_BUNDLE_ID:-}" && "${_MOLE_PREFETCHED_PLIST_BUNDLE_PATH:-}" == "$plist" ]]; then
+        bundle_id="$_MOLE_PREFETCHED_PLIST_BUNDLE_ID"
+        bundle_id="${bundle_id//|/-}"
+        bundle_id="${bundle_id//[$'\t\r\n']/}"
+    elif [[ -f "$plist" ]]; then
         bundle_id=$(plutil -extract CFBundleIdentifier raw "$plist" 2> /dev/null || echo "")
         bundle_id="${bundle_id//|/-}"
         bundle_id="${bundle_id//[$'\t\r\n']/}"
@@ -670,7 +892,7 @@ uninstall_app_is_currently_eligible() {
         return 1
     fi
 
-    if uninstall_app_is_background_only "$app_path" && ! uninstall_app_is_directly_in_search_root "$app_path"; then
+    if ! uninstall_app_is_directly_in_search_root "$app_path" && uninstall_app_is_background_only "$app_path"; then
         return 1
     fi
 
@@ -824,6 +1046,7 @@ uninstall_app_inventory_fingerprint() {
     {
         while IFS= read -r pkg_app_path; do
             [[ -n "$pkg_app_path" && -d "$pkg_app_path" ]] || continue
+            uninstall_app_path_is_listable "$pkg_app_path" || continue
             app_mtime=$(get_file_mtime "$pkg_app_path")
             info_mtime=$(get_file_mtime "$pkg_app_path/Contents/Info.plist")
             printf '%s|%s|%s\n' "$pkg_app_path" "${app_mtime:-0}" "${info_mtime:-0}"
@@ -926,6 +1149,7 @@ _scan_discover_apps() {
     local pkg_app_path
     while IFS= read -r pkg_app_path; do
         [[ -n "$pkg_app_path" ]] || continue
+        uninstall_app_path_is_listable "$pkg_app_path" || continue
 
         local app_mtime
         app_mtime=$(get_file_mtime "$pkg_app_path")
@@ -1032,16 +1256,70 @@ _scan_partition_cache() {
         if [[ -s "$cached_rows_file" ]]; then
             metadata_worker_output_dir=$(create_temp_dir) || return 1
         fi
+        local -a _warm_rows_app=() _warm_rows_mtime=() _warm_rows_bundle=() _warm_rows_display=() _warm_rows_size=()
+        local -a _warm_batch_plists=() _warm_batch_row_idx=() _warm_resolved_plist_path=() _warm_resolved_bundle_id=()
         local cached_app_path cached_app_mtime cached_bundle_id cached_display_name cached_size_kb
-        local completed_pid="" worker_slot warm_rc=0
+        local warm_idx=0
         while IFS='|' read -r cached_app_path cached_app_mtime cached_bundle_id cached_display_name cached_size_kb; do
+            _warm_rows_app+=("$cached_app_path")
+            _warm_rows_mtime+=("$cached_app_mtime")
+            _warm_rows_bundle+=("$cached_bundle_id")
+            _warm_rows_display+=("$cached_display_name")
+            _warm_rows_size+=("$cached_size_kb")
+            _warm_resolved_plist_path+=("")
+            _warm_resolved_bundle_id+=("")
+            local warm_plist="$cached_app_path/Contents/Info.plist"
+            mole_is_playcover_app "$cached_app_path" && warm_plist="$cached_app_path/Info.plist"
+            if [[ -f "$warm_plist" ]]; then
+                _warm_batch_plists+=("$warm_plist")
+                _warm_batch_row_idx+=("$warm_idx")
+                _warm_resolved_plist_path[warm_idx]="$warm_plist"
+            fi
+            warm_idx=$((warm_idx + 1))
+        done < "$cached_rows_file"
+
+        if [[ ${#_warm_batch_plists[@]} -gt 0 ]]; then
+            local _warm_batch_out="${metadata_worker_output_dir}/warm.plutil"
+            local _warm_batch_rc=0
+            _mole_plutil_batch_extract_cfbundle_ids "$_warm_batch_out" "" "${_warm_batch_plists[@]}" || _warm_batch_rc=$?
+            if [[ $_warm_batch_rc -eq 0 && -f "$_warm_batch_out" ]]; then
+                local _warm_bid="" _warm_bi=0
+                while IFS= read -r _warm_bid && [[ $_warm_bi -lt ${#_warm_batch_row_idx[@]} ]]; do
+                    if [[ -n "$_warm_bid" && "$_warm_bid" != "(null)" ]]; then
+                        _warm_resolved_bundle_id[${_warm_batch_row_idx[$_warm_bi]}]="$_warm_bid"
+                    fi
+                    _warm_bi=$((_warm_bi + 1))
+                done < "$_warm_batch_out"
+            fi
+            rm -f "$_warm_batch_out" # SAFE: exact batch plutil scratch file created above
+            if [[ $_warm_batch_rc -ge 128 ]]; then
+                rmdir "$metadata_worker_output_dir" 2> /dev/null || true
+                metadata_worker_output_dir=""
+                return "$_warm_batch_rc"
+            fi
+        fi
+
+        local completed_pid="" worker_slot warm_rc=0
+        warm_idx=0
+        while [[ $warm_idx -lt ${#_warm_rows_app[@]} ]]; do
             local warm_output="${metadata_worker_output_dir}/warm.${#metadata_worker_outputs[@]}"
             metadata_worker_outputs+=("$warm_output")
+            local _warm_pre_path="${_warm_resolved_plist_path[$warm_idx]:-}"
+            local _warm_pre_id="${_warm_resolved_bundle_id[$warm_idx]:-}"
             (
                 umask 077
-                use_cached_scan_metadata "$cached_app_path" "$cached_app_mtime" "$cached_bundle_id" "$cached_display_name" "$cached_size_kb" "$warm_output" || true
+                _MOLE_PREFETCHED_PLIST_BUNDLE_PATH="$_warm_pre_path" \
+                    _MOLE_PREFETCHED_PLIST_BUNDLE_ID="$_warm_pre_id" \
+                    use_cached_scan_metadata \
+                    "${_warm_rows_app[$warm_idx]}" \
+                    "${_warm_rows_mtime[$warm_idx]}" \
+                    "${_warm_rows_bundle[$warm_idx]}" \
+                    "${_warm_rows_display[$warm_idx]}" \
+                    "${_warm_rows_size[$warm_idx]}" \
+                    "$warm_output" || true
             ) < /dev/null &
             metadata_worker_pids+=("$!")
+            warm_idx=$((warm_idx + 1))
             if [[ ${#metadata_worker_pids[@]} -ge $max_parallel ]]; then
                 warm_rc=0
                 mole_wait_for_any_worker completed_pid "${metadata_worker_pids[@]}" || warm_rc=$?
@@ -1055,7 +1333,7 @@ _scan_partition_cache() {
                     fi
                 done
             fi
-        done < "$cached_rows_file"
+        done
         if [[ $warm_rc -ge 128 ]]; then
             _scan_stop_metadata_workers
         fi
@@ -1113,8 +1391,8 @@ _scan_resolve_uncached() {
     fi
     local max_parallel
     max_parallel=$(get_optimal_parallel_jobs "io")
-    if [[ $max_parallel -lt 8 ]]; then
-        max_parallel=8 # At least 8 for good performance
+    if [[ ! "$max_parallel" =~ ^[0-9]+$ || $max_parallel -lt 1 ]]; then
+        max_parallel=1
     elif [[ $max_parallel -gt 32 ]]; then
         max_parallel=32 # Cap at 32 to avoid too many processes
     fi
@@ -1156,12 +1434,93 @@ _scan_resolve_uncached() {
     # Also avoids expanding an empty array; macOS bash 3.2 (the /bin/bash that
     # this script targets) treats `"${empty[@]}"` as unbound under `set -u`.
     if ((total_apps > 0)); then
+        local -a _cold_prefetched_size_path=() _cold_prefetched_size_kb=()
+        local -a _cold_batch_paths=() _cold_batch_size_tuple_idx=()
+        local -a _cold_prefetched_plist_path=() _cold_prefetched_bundle_id=()
+        local -a _cold_batch_plists=() _cold_batch_plist_tuple_idx=()
+        local _cold_idx=0 _cold_tuple _cold_path _cold_plist
+        for _cold_tuple in "${app_data_tuples[@]}"; do
+            _cold_prefetched_size_path+=("")
+            _cold_prefetched_size_kb+=("")
+            _cold_prefetched_plist_path+=("")
+            _cold_prefetched_bundle_id+=("")
+            IFS='|' read -r _cold_path _ <<< "$_cold_tuple"
+            if [[ -n "$_cold_path" && -d "$_cold_path" ]]; then
+                _cold_batch_paths+=("$_cold_path")
+                _cold_batch_size_tuple_idx+=("$_cold_idx")
+                _cold_plist="$_cold_path/Contents/Info.plist"
+                mole_is_playcover_app "$_cold_path" && _cold_plist="$_cold_path/Info.plist"
+                if [[ -f "$_cold_plist" ]]; then
+                    _cold_batch_plists+=("$_cold_plist")
+                    _cold_batch_plist_tuple_idx+=("$_cold_idx")
+                    _cold_prefetched_plist_path[_cold_idx]="$_cold_plist"
+                fi
+            fi
+            _cold_idx=$((_cold_idx + 1))
+        done
+
+        if ((${#_cold_batch_paths[@]} >= 2)); then
+            local _cold_batch_dir="" _cold_batch_out=""
+            if _cold_batch_dir=$(create_temp_dir); then
+                _cold_batch_out="${_cold_batch_dir}/mdls_size.out"
+                local _cold_batch_rc=0
+                _uninstall_batch_mdls_size_kb "$_cold_batch_out" "${_cold_batch_paths[@]}" || _cold_batch_rc=$?
+                if [[ $_cold_batch_rc -eq 0 && -f "$_cold_batch_out" ]]; then
+                    local _cold_kb="" _cold_bi=0
+                    while IFS= read -r _cold_kb && [[ $_cold_bi -lt ${#_cold_batch_size_tuple_idx[@]} ]]; do
+                        local _target_idx="${_cold_batch_size_tuple_idx[$_cold_bi]}"
+                        _cold_prefetched_size_path[_target_idx]="${_cold_batch_paths[$_cold_bi]}"
+                        _cold_prefetched_size_kb[_target_idx]="$_cold_kb"
+                        _cold_bi=$((_cold_bi + 1))
+                    done < "$_cold_batch_out"
+                fi
+                rm -f "$_cold_batch_out" "${_cold_batch_out}.raw" # SAFE: exact batch mdls scratch files
+                rmdir "$_cold_batch_dir" 2> /dev/null || true
+                if [[ $_cold_batch_rc -ge 128 ]]; then
+                    return "$_cold_batch_rc"
+                fi
+            fi
+        fi
+
+        if ((total_apps >= 2 && ${#_cold_batch_plists[@]} > 0)); then
+            local _cold_plutil_dir="" _cold_plutil_out=""
+            if _cold_plutil_dir=$(create_temp_dir); then
+                _cold_plutil_out="${_cold_plutil_dir}/cold.plutil"
+                local _cold_plutil_rc=0
+                _mole_plutil_batch_extract_cfbundle_ids "$_cold_plutil_out" "" "${_cold_batch_plists[@]}" || _cold_plutil_rc=$?
+                if [[ $_cold_plutil_rc -eq 0 && -f "$_cold_plutil_out" ]]; then
+                    local _cold_bid="" _cold_bi=0
+                    while IFS= read -r _cold_bid && [[ $_cold_bi -lt ${#_cold_batch_plist_tuple_idx[@]} ]]; do
+                        if [[ -n "$_cold_bid" && "$_cold_bid" != "(null)" ]]; then
+                            _cold_prefetched_bundle_id[${_cold_batch_plist_tuple_idx[$_cold_bi]}]="$_cold_bid"
+                        fi
+                        _cold_bi=$((_cold_bi + 1))
+                    done < "$_cold_plutil_out"
+                fi
+                rm -f "$_cold_plutil_out" # SAFE: exact batch plutil scratch file created above
+                rmdir "$_cold_plutil_dir" 2> /dev/null || true
+                if [[ $_cold_plutil_rc -ge 128 ]]; then
+                    return "$_cold_plutil_rc"
+                fi
+            fi
+        fi
+
+        local _tuple_idx=0
         for app_data_tuple in "${app_data_tuples[@]}"; do
             ((app_count++))
+            local _pre_size_path="${_cold_prefetched_size_path[$_tuple_idx]:-}"
+            local _pre_size_kb="${_cold_prefetched_size_kb[$_tuple_idx]:-}"
+            local _pre_plist_path="${_cold_prefetched_plist_path[$_tuple_idx]:-}"
+            local _pre_bundle_id="${_cold_prefetched_bundle_id[$_tuple_idx]:-}"
+            _tuple_idx=$((_tuple_idx + 1))
             # Redirect stdin from /dev/null so the perl timeout fallback used by
             # process_app_metadata does not hand the controlling terminal to its
             # timed mdls/du child from this background worker (issue #1222).
-            process_app_metadata "$app_data_tuple" "$scan_raw_file" < /dev/null &
+            _MOLE_PREFETCHED_APP_SIZE_PATH="$_pre_size_path" \
+                _MOLE_PREFETCHED_APP_SIZE_KB="$_pre_size_kb" \
+                _MOLE_PREFETCHED_PLIST_BUNDLE_PATH="$_pre_plist_path" \
+                _MOLE_PREFETCHED_PLIST_BUNDLE_ID="$_pre_bundle_id" \
+                process_app_metadata "$app_data_tuple" "$scan_raw_file" < /dev/null &
             metadata_worker_pids+=($!)
             update_scan_status "Scanning applications..." "$app_count" "$total_apps"
 
@@ -1762,8 +2121,12 @@ cleanup() {
         wait "$sudo_keepalive_pid" 2> /dev/null || true
         sudo_keepalive_pid=""
     fi
-    # Log session end
-    log_operation_session_end "uninstall" "${files_cleaned:-0}" "${total_size_cleaned:-0}"
+    # main opens the session only after its flags are parsed, so --help,
+    # --list and a rejected flag reach this EXIT cleanup without one; an end
+    # marker then showed up in mo history as an uninstall run.
+    if [[ "${_MOLE_OPLOG_RUN_COMMAND:-}" == "uninstall" ]]; then
+        log_operation_session_end "uninstall" "${files_cleaned:-0}" "${total_size_cleaned:-0}"
+    fi
     cleanup_temp_files
     show_cursor
     exit "$exit_code"
@@ -1776,9 +2139,72 @@ trap 'cleanup 143' TERM
 # Match app names from scan data against user-provided search terms.
 # Performs case-insensitive substring matching on app display names.
 # Returns matched entries from apps_data in selected_apps.
+# A native app and the Chrome or Comet web app of the same name answer to one
+# exact name. Taking the first row uninstalled whichever the scan listed first,
+# so the name is skipped instead; each path is shown and the interactive picker
+# decides. Another name in the same command may still select one of them.
+# Args: the query as typed, then the apps_data indices it exactly names.
+uninstall_warn_ambiguous_name() {
+    local query="$1" ambiguous_idx ambiguous_path
+    shift
+    MOLE_UNINSTALL_NAME_AMBIGUOUS=true
+    printf '%b %s\n' "${YELLOW}Warning:${NC}" \
+        "'$(mole_terminal_safe_text "$query")' matches $# applications; skipping this name:"
+    for ambiguous_idx in "$@"; do
+        IFS='|' read -r _ ambiguous_path _ <<< "${apps_data[$ambiguous_idx]}"
+        echo "  $(mole_terminal_safe_text "$ambiguous_path")"
+    done
+    echo "Run glimwell uninstall without a name to choose one, or pass one of these paths."
+}
+
+# A query that starts with /, ./, ../ or ~/ names one bundle by its path, so
+# same-named apps (a renamed product beside its predecessor, a native app and
+# its web app) can be told apart without the interactive picker. It matches
+# the inventory path as listed, or the folder that path resolves to through a
+# symlink or a relative form; never a display name, and never as a substring.
+# Other queries keep name matching, so "AC/DC" is still a name.
+uninstall_query_is_path() {
+    # shellcheck disable=SC2088  # A quoted ~/ reaches us unexpanded; match it literally.
+    case "$1" in
+        /* | ./* | ../* | "~/"*) return 0 ;;
+    esac
+    return 1
+}
+
+# Prints the apps_data index of the row a path query names; returns 1 for none.
+uninstall_app_index_for_path() {
+    local typed="$1" physical="" row row_path idx=0
+    # shellcheck disable=SC2088  # A quoted ~/ reaches us unexpanded; expand it here.
+    [[ "$typed" == "~/"* ]] && typed="$HOME/${typed#"~/"}"
+    while [[ "$typed" == */ && "$typed" != "/" ]]; do
+        typed="${typed%/}"
+    done
+    [[ "$typed" == /* ]] || typed="$PWD/$typed"
+    if [[ -d "$typed" ]]; then
+        physical=$(cd -P -- "$typed" 2> /dev/null && pwd -P) || physical=""
+    fi
+    for row in "${apps_data[@]+"${apps_data[@]}"}"; do
+        IFS='|' read -r _ row_path _ <<< "$row"
+        if [[ "$row_path" == "$typed" || (-n "$physical" && "$row_path" == "$physical") ]]; then
+            printf '%s\n' "$idx"
+            return 0
+        fi
+        idx=$((idx + 1))
+    done
+    return 1
+}
+
 match_apps_by_name() {
-    local -a search_terms=("$@")
+    # A blank word is a substring of every name, so it would select every app.
+    local -a search_terms=()
+    local raw_term
+    for raw_term in "$@"; do
+        if [[ -n "${raw_term//[[:space:]]/}" ]]; then
+            search_terms+=("$raw_term")
+        fi
+    done
     selected_apps=()
+    [[ ${#search_terms[@]} -gt 0 ]] || return 0
     local -a matched_indices=()
 
     # Lowercase every display name and bundle directory name in one tr pass,
@@ -1798,7 +2224,7 @@ match_apps_by_name() {
         done
         while IFS= read -r lower_line; do
             lower_output+=("$lower_line")
-        done < <(printf '%s\n' "${lower_input[@]}" | /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null)
+        done < <(printf '%s\n' "${lower_input[@]}" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null)
         # tr stops at the first byte that is not valid in the locale, which
         # would leave every later app unmatched. Redo the names one by one
         # then, folding only ASCII for a name tr cannot read.
@@ -1806,7 +2232,7 @@ match_apps_by_name() {
             local lower_folded
             lower_output=()
             for lower_line in "${lower_input[@]}"; do
-                lower_folded=$(printf '%s\n' "$lower_line" | /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                lower_folded=$(printf '%s\n' "$lower_line" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
                     lower_folded=$(printf '%s\n' "$lower_line" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
                 lower_output+=("$lower_folded")
             done
@@ -1825,12 +2251,48 @@ match_apps_by_name() {
     # name, that is the query, UNLESS every word already exactly names its
     # own installed app: with Foo.app, Bar.app, and "Foo Bar.app" all
     # present, `mo uninstall Foo Bar` keeps its original two-app meaning
-    # rather than silently collapsing into the third.
+    # rather than silently collapsing into the third. Without an exact
+    # name, apps whose name holds the joined words are the query: zsh
+    # cannot pass "T3 Code (Beta)" unquoted, and "Code" alone also took
+    # Xcode and CrommaCode.
     if [[ ${#search_terms[@]} -gt 1 ]]; then
+        # An unquoted path with spaces arrives as several words; matching
+        # "Creator" alone would take "Pages Creator Studio" by substring.
+        local joined_path_idx=""
+        if uninstall_query_is_path "${search_terms[0]}"; then
+            if joined_path_idx=$(uninstall_app_index_for_path "${search_terms[*]}"); then
+                selected_apps=("${apps_data[$joined_path_idx]}")
+                return 0
+            fi
+            # A missing unquoted path with spaces must not fall through and
+            # match its trailing words as app names by substring (#2581).
+            # Keep mixed calls (complete .app path + name, or several paths)
+            # on the per-argument loop below.
+            local first_path_term="${search_terms[0]}"
+            while [[ "$first_path_term" == */ && "$first_path_term" != "/" ]]; do
+                first_path_term="${first_path_term%/}"
+            done
+            if [[ "$first_path_term" != *.[aA][pP][pP] ]] &&
+                ! uninstall_app_index_for_path "${search_terms[0]}" > /dev/null; then
+                local trailing_has_path=false trailing_term
+                for trailing_term in "${search_terms[@]:1}"; do
+                    if uninstall_query_is_path "$trailing_term"; then
+                        trailing_has_path=true
+                        break
+                    fi
+                done
+                if [[ "$trailing_has_path" == "false" ]]; then
+                    # %s, not echo -e: a typed \c would cut the line short.
+                    printf '%b %s\n' "${YELLOW}Warning:${NC}" "No installed application at '${search_terms[*]}'"
+                    return 0
+                fi
+            fi
+        fi
         local every_word_exact=true
         local word word_lower word_hit word_idx
         for word in "${search_terms[@]}"; do
-            word_lower=$(echo "$word" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            word_lower=$(printf '%s\n' "$word" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                word_lower=$(printf '%s\n' "$word" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
             word_hit=false
             word_idx=0
             while [[ $word_idx -lt ${#apps_data[@]} ]]; do
@@ -1847,49 +2309,84 @@ match_apps_by_name() {
         done
         if [[ "$every_word_exact" == "false" ]]; then
             local joined_lower joined_app joined_idx=0
-            joined_lower=$(echo "$*" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            local -a joined_exact=()
+            joined_lower=$(printf '%s\n' "${search_terms[*]}" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+                joined_lower=$(printf '%s\n' "${search_terms[*]}" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
             for joined_app in "${apps_data[@]}"; do
                 if [[ "${app_names_lower[$joined_idx]}" == "$joined_lower" || "${app_dirs_lower[$joined_idx]}" == "$joined_lower" ]]; then
-                    selected_apps=("$joined_app")
-                    return 0
+                    joined_exact+=("$joined_idx")
                 fi
                 joined_idx=$((joined_idx + 1))
             done
+            if [[ ${#joined_exact[@]} -eq 1 ]]; then
+                selected_apps=("${apps_data[${joined_exact[0]}]}")
+                return 0
+            elif [[ ${#joined_exact[@]} -gt 1 ]]; then
+                uninstall_warn_ambiguous_name "${search_terms[*]}" "${joined_exact[@]}"
+                return 0
+            fi
+            joined_idx=0
+            for joined_app in "${apps_data[@]}"; do
+                if [[ "${app_names_lower[$joined_idx]}" == *"$joined_lower"* || "${app_dirs_lower[$joined_idx]}" == *"$joined_lower"* ]]; then
+                    selected_apps+=("$joined_app")
+                fi
+                joined_idx=$((joined_idx + 1))
+            done
+            [[ ${#selected_apps[@]} -eq 0 ]] || return 0
         fi
     fi
 
     for search_term in "${search_terms[@]}"; do
+        if uninstall_query_is_path "$search_term"; then
+            local path_idx="" path_seen=false path_mi
+            if path_idx=$(uninstall_app_index_for_path "$search_term"); then
+                for path_mi in "${matched_indices[@]+"${matched_indices[@]}"}"; do
+                    [[ "$path_mi" == "$path_idx" ]] && path_seen=true && break
+                done
+                if [[ "$path_seen" == "false" ]]; then
+                    selected_apps+=("${apps_data[$path_idx]}")
+                    matched_indices+=("$path_idx")
+                fi
+            else
+                # %s, not echo -e: a typed \c would cut the line short.
+                printf '%b %s\n' "${YELLOW}Warning:${NC}" "No installed application at '$search_term'"
+            fi
+            continue
+        fi
         local search_lower
-        search_lower=$(echo "$search_term" | /usr/bin/tr '[:upper:]' '[:lower:]')
-        # Escape glob characters to prevent pattern injection
-        search_lower=${search_lower//\\/\\\\}
-        search_lower=${search_lower//\*/\\*}
-        search_lower=${search_lower//\?/\\?}
-        search_lower=${search_lower//\[/\\[}
+        search_lower=$(printf '%s\n' "$search_term" | uninstall_run_with_user_locale /usr/bin/tr '[:upper:]' '[:lower:]' 2> /dev/null) ||
+            search_lower=$(printf '%s\n' "$search_term" | LC_ALL=C /usr/bin/tr '[:upper:]' '[:lower:]')
+        # Every comparison below quotes the query, so [, *, ? and \ already
+        # match only themselves. Escaping them as well added backslashes the
+        # names do not contain, and "Example [Beta]" matched nothing.
         local found=false
         local idx=0
+        local -a exact_indices=()
         for app_data in "${apps_data[@]}"; do
-            local name_lower="${app_names_lower[$idx]}"
-            # Also try matching against the .app directory base name
-            local dir_lower="${app_dirs_lower[$idx]}"
-
-            if [[ "$name_lower" == "$search_lower" || "$dir_lower" == "$search_lower" ]]; then
-                # Exact match - prefer this
-                local already=false
-                local mi
-                for mi in "${matched_indices[@]+"${matched_indices[@]}"}"; do
-                    [[ -z "$mi" ]] && continue
-                    [[ "$mi" == "$idx" ]] && already=true && break
-                done
-                if [[ "$already" == "false" ]]; then
-                    selected_apps+=("$app_data")
-                    matched_indices+=("$idx")
-                fi
-                found=true
-                break
+            # Also match the .app directory base name; an exact match is preferred.
+            if [[ "${app_names_lower[$idx]}" == "$search_lower" || "${app_dirs_lower[$idx]}" == "$search_lower" ]]; then
+                exact_indices+=("$idx")
             fi
             idx=$((idx + 1))
         done
+        if [[ ${#exact_indices[@]} -gt 1 ]]; then
+            # found stays true so the substring pass cannot take them all.
+            uninstall_warn_ambiguous_name "$search_term" "${exact_indices[@]}"
+            found=true
+        elif [[ ${#exact_indices[@]} -eq 1 ]]; then
+            idx="${exact_indices[0]}"
+            local already=false
+            local mi
+            for mi in "${matched_indices[@]+"${matched_indices[@]}"}"; do
+                [[ -z "$mi" ]] && continue
+                [[ "$mi" == "$idx" ]] && already=true && break
+            done
+            if [[ "$already" == "false" ]]; then
+                selected_apps+=("${apps_data[$idx]}")
+                matched_indices+=("$idx")
+            fi
+            found=true
+        fi
 
         # If no exact match, try substring match
         if [[ "$found" == "false" ]]; then
@@ -1915,24 +2412,76 @@ match_apps_by_name() {
             done
         fi
 
+        # `mo uninstall --list` prints the cask token as uninstall_name for
+        # Homebrew apps, so a token that names no app must still find its app.
         if [[ "$found" == "false" ]]; then
-            echo -e "${YELLOW}Warning:${NC} No application found matching '$search_term'"
+            local -a cask_indices=() cask_apps=()
+            local cask_app cask_line cask_app_path cask_token cask_rc
+            while IFS= read -r cask_line; do
+                [[ -n "$cask_line" ]] && cask_apps+=("$cask_line")
+            done < <(brew_cask_token_app_names "$search_lower")
+            if [[ ${#cask_apps[@]} -gt 0 ]]; then
+                idx=0
+                for app_data in "${apps_data[@]}"; do
+                    IFS='|' read -r _ cask_app_path _ <<< "$app_data"
+                    for cask_app in "${cask_apps[@]}"; do
+                        [[ "${cask_app_path##*/}" == "$cask_app" ]] || continue
+                        cask_rc=0
+                        cask_token=$(get_brew_cask_name "$cask_app_path" 2> /dev/null) || cask_rc=$?
+                        [[ $cask_rc -ge 128 ]] && return "$cask_rc"
+                        [[ $cask_rc -eq 0 && "$cask_token" == "$search_lower" ]] && cask_indices+=("$idx")
+                        break
+                    done
+                    idx=$((idx + 1))
+                done
+            fi
+            if [[ ${#cask_indices[@]} -gt 1 ]]; then
+                uninstall_warn_ambiguous_name "$search_term" "${cask_indices[@]}"
+                found=true
+            elif [[ ${#cask_indices[@]} -eq 1 ]]; then
+                idx="${cask_indices[0]}"
+                local already=false
+                local mi
+                for mi in "${matched_indices[@]+"${matched_indices[@]}"}"; do
+                    [[ -z "$mi" ]] && continue
+                    [[ "$mi" == "$idx" ]] && already=true && break
+                done
+                if [[ "$already" == "false" ]]; then
+                    selected_apps+=("${apps_data[$idx]}")
+                    matched_indices+=("$idx")
+                fi
+                found=true
+            fi
+        fi
+
+        if [[ "$found" == "false" ]]; then
+            # %s, not echo -e: a typed \c would cut the line short.
+            printf '%b %s\n' "${YELLOW}Warning:${NC}" "No application found matching '$search_term'"
         fi
     done
 }
 
-# Escape a value for embedding in a single-line JSON string. Only handles
-# the chars that would break a one-line value: backslash, quote, and C0
-# whitespace. Bundle IDs / display names never contain control bytes worth
-# preserving in this output.
-uninstall_list_json_escape() {
-    local s="$1"
+# Escape a field for a JSON string without changing the filename it represents.
+uninstall_list_json_escape_into() {
+    local s="$1" LC_ALL=C
     s="${s//\\/\\\\}"
     s="${s//\"/\\\"}"
-    s="${s//$'\t'/ }"
-    s="${s//$'\r'/ }"
-    s="${s//$'\n'/ }"
-    printf '%s' "$s"
+
+    if [[ "$s" == *[$'\001'-$'\037']* ]]; then
+        local escaped="" char code i
+        for ((i = 0; i < ${#s}; i++)); do
+            char="${s:i:1}"
+            if [[ "$char" == [$'\001'-$'\037'] ]]; then
+                printf -v code '\\u%04x' "'$char"
+                escaped+="$code"
+            else
+                escaped+="$char"
+            fi
+        done
+        s="$escaped"
+    fi
+
+    printf -v "$2" '%s' "$s"
 }
 
 # Read-only listing: surface each installed app's display name, bundle id,
@@ -1994,6 +2543,7 @@ uninstall_list_apps() {
         printf '['
         local first=1
         local app_data
+        local json_app_name json_bundle_id json_uninstall_name json_app_path json_size_display
         for app_data in "${apps_data[@]+"${apps_data[@]}"}"; do
             IFS='|' read -r _ app_path app_name bundle_id size _ _ <<< "$app_data"
             local cask=""
@@ -2004,20 +2554,25 @@ uninstall_list_apps() {
             local source_label="App"
             [[ -n "$cask" ]] && source_label="Homebrew"
             local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
+            uninstall_normalize_size_display_into size_display "$size" "$app_path"
             if [[ $first -eq 1 ]]; then
                 first=0
                 printf '\n'
             else
                 printf ',\n'
             fi
+            uninstall_list_json_escape_into "$app_name" json_app_name
+            uninstall_list_json_escape_into "$bundle_id" json_bundle_id
+            uninstall_list_json_escape_into "$uninstall_name" json_uninstall_name
+            uninstall_list_json_escape_into "$app_path" json_app_path
+            uninstall_list_json_escape_into "$size_display" json_size_display
             printf '  {"name": "%s", "bundle_id": "%s", "source": "%s", "uninstall_name": "%s", "path": "%s", "size": "%s"}' \
-                "$(uninstall_list_json_escape "$app_name")" \
-                "$(uninstall_list_json_escape "$bundle_id")" \
+                "$json_app_name" \
+                "$json_bundle_id" \
                 "$source_label" \
-                "$(uninstall_list_json_escape "$uninstall_name")" \
-                "$(uninstall_list_json_escape "$app_path")" \
-                "$(uninstall_list_json_escape "$size_display")"
+                "$json_uninstall_name" \
+                "$json_app_path" \
+                "$json_size_display"
         done
         if [[ $first -eq 0 ]]; then
             printf '\n'
@@ -2048,7 +2603,7 @@ uninstall_list_apps() {
         fi
         local uninstall_name="${cask:-$app_name}"
         local size_display
-        size_display=$(uninstall_normalize_size_display "$size" "$app_path")
+        uninstall_normalize_size_display_into size_display "$size" "$app_path"
 
         # Truncate by display columns, then adjust printf width for CJK.
         # printf counts bytes (LC_ALL=C), but CJK chars are 3 bytes yet only
@@ -2058,6 +2613,9 @@ uninstall_list_apps() {
         # gets the same treatment: a byte slice would split a CJK character.
         local name_trunc name_display_w name_byte_count name_printf_w
         local un_trunc un_display_w un_byte_count un_printf_w
+        # NAME drops invisible marks; UNINSTALL NAME keeps the bundle's bytes so
+        # a copied value still matches exactly in `mo uninstall <name>`.
+        mole_strip_invisible_marks app_name "$app_name"
         name_trunc=$(truncate_by_display_width "$app_name" 34)
         name_display_w=$(get_display_width "$name_trunc")
         un_trunc=$(truncate_by_display_width "$uninstall_name" 28)
@@ -2084,9 +2642,103 @@ uninstall_list_apps() {
             "$size_display"
     done
 
-    printf '\n%d application(s)  |  Remove with: glimwell uninstall <UNINSTALL NAME>\n\n' "$total"
+    printf '\n%d application(s)  |  Remove with: glimwell uninstall <UNINSTALL NAME>\n' "$total"
+    printf 'For a name several apps share, run glimwell uninstall without a name and choose one.\n\n'
     [[ -z "$brew_inventory_dir" ]] || rm -rf -- "$brew_inventory_dir" # SAFE: private read-only Homebrew inventory directory created above
     return 0
+}
+
+# Print a column-aligned summary table for matched or interactively selected apps.
+_uninstall_print_selected_summary() {
+    local header="$1"
+    local selection_count=${#selected_apps[@]}
+    [[ $selection_count -eq 0 ]] && return 0
+
+    echo -e "${BLUE}${ICON_CONFIRM}${NC} ${header}"
+
+    local index_width=${#selection_count}
+    local -a row_names=()
+    local -a row_sizes=()
+    local -a row_lasts=()
+    local max_name_display_width=0
+    local max_size_width=0
+    local max_last_width=0
+    local selected_app app_path app_name size last_used size_display last_display
+    local -a row_widths=()
+    for selected_app in "${selected_apps[@]}"; do
+        IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
+        mole_terminal_safe_text_into app_name "$app_name"
+        row_names+=("$app_name")
+        local name_width
+        _mole_get_display_width_into name_width "$app_name"
+        [[ $name_width -gt $max_name_display_width ]] && max_name_display_width=$name_width
+        uninstall_normalize_size_display_into size_display "$size" "$app_path"
+        [[ ${#size_display} -gt $max_size_width ]] && max_size_width=${#size_display}
+        _mole_format_last_used_summary_into last_display "$last_used"
+        if [[ -z "$last_display" || "$last_display" == "Never" ]]; then
+            last_display="Unknown"
+        fi
+        row_sizes+=("$size_display")
+        row_lasts+=("$last_display")
+        [[ ${#last_display} -gt $max_last_width ]] && max_last_width=${#last_display}
+    done
+    ((max_size_width < 5)) && max_size_width=5
+    ((max_last_width < 5)) && max_last_width=5
+    ((max_name_display_width < 16)) && max_name_display_width=16
+
+    local term_width
+    term_width=$(tput cols 2> /dev/null || echo 100)
+    local available_for_name=$((term_width - 16 - index_width - max_size_width - max_last_width))
+
+    local min_name_width=24
+    if [[ $term_width -ge 120 ]]; then
+        min_name_width=50
+    elif [[ $term_width -ge 100 ]]; then
+        min_name_width=42
+    elif [[ $term_width -ge 80 ]]; then
+        min_name_width=30
+    fi
+
+    local name_trunc_limit=$max_name_display_width
+    [[ $name_trunc_limit -lt $min_name_width ]] && name_trunc_limit=$min_name_width
+    [[ $name_trunc_limit -gt $available_for_name ]] && name_trunc_limit=$available_for_name
+    [[ $name_trunc_limit -gt 60 ]] && name_trunc_limit=60
+    [[ $name_trunc_limit -lt 1 ]] && name_trunc_limit=1
+
+    max_name_display_width=0
+
+    local i current_width
+    for ((i = 0; i < selection_count; i++)); do
+        _mole_truncate_by_display_width_into app_name "${row_names[$i]}" "$name_trunc_limit"
+        row_names[i]="$app_name"
+        _mole_get_display_width_into current_width "$app_name"
+        row_widths+=("$current_width")
+        [[ $current_width -gt $max_name_display_width ]] && max_name_display_width=$current_width
+    done
+
+    ((max_name_display_width < 16)) && max_name_display_width=16
+
+    for ((i = 0; i < selection_count; i++)); do
+        local name_cell="${row_names[$i]}"
+        local size_cell="${row_sizes[$i]}"
+        local last_cell="${row_lasts[$i]}"
+        local name_display_width="${row_widths[$i]}"
+
+        # Get byte count for printf width calculation
+        local old_lc="${LC_ALL:-}"
+        export LC_ALL=C
+        local name_byte_count=${#name_cell}
+        if [[ -n "$old_lc" ]]; then
+            export LC_ALL="$old_lc"
+        else
+            unset LC_ALL
+        fi
+
+        local padding_needed=$((max_name_display_width - name_display_width))
+        local printf_name_width=$((name_byte_count + padding_needed))
+
+        printf "%*d. %-*s  %*s  |  Last: %s\n" "$index_width" "$((i + 1))" "$printf_name_width" "$name_cell" "$max_size_width" "$size_cell" "$last_cell"
+    done
 }
 
 main() {
@@ -2098,8 +2750,10 @@ main() {
     # Default to Trash routing so an accidental uninstall is recoverable.
     # The caller can opt back into rm -rf with --permanent. See #723.
     export MOLE_DELETE_MODE="${MOLE_DELETE_MODE:-trash}"
-    # Only the --with-data flag preselects personal data, never the environment.
-    MOLE_UNINSTALL_WITH_DATA=0
+    # The starting selection of the data review comes from the flags, never
+    # the environment: the app's own identifier data by default (`own`), every
+    # personal path with --with-data, none with --keep-data.
+    MOLE_UNINSTALL_WITH_DATA=own
 
     # glimwell: --json and --only FILE are the Glimwell app's interface
     # (lib/glimwell/uninstall_json.sh). Take them out before the usual parse.
@@ -2129,9 +2783,15 @@ main() {
 
     # Parse flags and collect app name arguments
     local -a app_name_args=()
-    local list_mode=0
-    for arg in "$@"; do
+    local list_mode=0 arg
+    while [[ $# -gt 0 ]]; do
+        arg="$1"
+        shift
         case "$arg" in
+            --)
+                app_name_args+=("$@")
+                break
+                ;;
             "--help" | "-h")
                 show_uninstall_help
                 exit 0
@@ -2147,6 +2807,9 @@ main() {
                 ;;
             "--with-data")
                 MOLE_UNINSTALL_WITH_DATA=1
+                ;;
+            "--keep-data")
+                MOLE_UNINSTALL_WITH_DATA=0
                 ;;
             "--list")
                 list_mode=1
@@ -2209,31 +2872,23 @@ main() {
             return 1
         fi
 
+        local MOLE_UNINSTALL_NAME_AMBIGUOUS=false
         match_apps_by_name "${app_name_args[@]}"
         rm -f "$apps_file" "${apps_file}.inventory" # SAFE: exact scan output and inventory sidecar
 
         if [[ ${#selected_apps[@]} -eq 0 ]]; then
             show_cursor
-            echo "No matching applications found."
+            # An ambiguous name already listed the apps it fits.
+            [[ "$MOLE_UNINSTALL_NAME_AMBIGUOUS" == true ]] || echo "No matching applications found."
             return 1
         fi
 
         show_cursor
-        clear_screen
+        # Clearing would wipe the skipped name's list of matching apps before
+        # the preview of what the other names selected.
+        [[ "$MOLE_UNINSTALL_NAME_AMBIGUOUS" == true ]] || clear_screen
         local selection_count=${#selected_apps[@]}
-        echo -e "${BLUE}${ICON_CONFIRM}${NC} Matched ${selection_count} app(s):"
-        local index=1
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
-            local safe_name
-            safe_name=$(mole_terminal_safe_text "$app_name")
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-            printf "%d. %s  %s  |  Last: %s\n" "$index" "$safe_name" "$size_display" "$last_display"
-            ((index++))
-        done
+        _uninstall_print_selected_summary "Matched ${selection_count} app(s):"
 
         printf '\n'
         # One confirmation, not two: batch_uninstall_applications renders the
@@ -2358,88 +3013,7 @@ main() {
             echo "No apps selected"
             continue
         fi
-        echo -e "${BLUE}${ICON_CONFIRM}${NC} Selected ${selection_count} apps:"
-        local -a summary_rows=()
-        local max_name_display_width=0
-        local max_size_width=0
-        local max_last_width=0
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r _ app_path app_name _ size last_used _ <<< "$selected_app"
-            local name_width=$(get_display_width "$app_name")
-            [[ $name_width -gt $max_name_display_width ]] && max_name_display_width=$name_width
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-            [[ ${#size_display} -gt $max_size_width ]] && max_size_width=${#size_display}
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-            [[ ${#last_display} -gt $max_last_width ]] && max_last_width=${#last_display}
-        done
-        ((max_size_width < 5)) && max_size_width=5
-        ((max_last_width < 5)) && max_last_width=5
-        ((max_name_display_width < 16)) && max_name_display_width=16
-
-        local term_width=$(tput cols 2> /dev/null || echo 100)
-        local available_for_name=$((term_width - 17 - max_size_width - max_last_width))
-
-        local min_name_width=24
-        if [[ $term_width -ge 120 ]]; then
-            min_name_width=50
-        elif [[ $term_width -ge 100 ]]; then
-            min_name_width=42
-        elif [[ $term_width -ge 80 ]]; then
-            min_name_width=30
-        fi
-
-        local name_trunc_limit=$max_name_display_width
-        [[ $name_trunc_limit -lt $min_name_width ]] && name_trunc_limit=$min_name_width
-        [[ $name_trunc_limit -gt $available_for_name ]] && name_trunc_limit=$available_for_name
-        [[ $name_trunc_limit -gt 60 ]] && name_trunc_limit=60
-
-        max_name_display_width=0
-
-        for selected_app in "${selected_apps[@]}"; do
-            IFS='|' read -r epoch app_path app_name bundle_id size last_used size_kb <<< "$selected_app"
-
-            local display_name
-            display_name=$(truncate_by_display_width "$app_name" "$name_trunc_limit")
-
-            local current_width
-            current_width=$(get_display_width "$display_name")
-            [[ $current_width -gt $max_name_display_width ]] && max_name_display_width=$current_width
-
-            local size_display
-            size_display=$(uninstall_normalize_size_display "$size" "$app_path")
-
-            local last_display
-            last_display=$(uninstall_normalize_last_used_display "$last_used")
-
-            summary_rows+=("$display_name|$size_display|$last_display")
-        done
-
-        ((max_name_display_width < 16)) && max_name_display_width=16
-
-        local index=1
-        for row in "${summary_rows[@]}"; do
-            IFS='|' read -r name_cell size_cell last_cell <<< "$row"
-            local name_display_width
-            name_display_width=$(get_display_width "$name_cell")
-
-            # Get byte count for printf width calculation
-            local old_lc="${LC_ALL:-}"
-            export LC_ALL=C
-            local name_byte_count=${#name_cell}
-            if [[ -n "$old_lc" ]]; then
-                export LC_ALL="$old_lc"
-            else
-                unset LC_ALL
-            fi
-
-            local padding_needed=$((max_name_display_width - name_display_width))
-            local printf_name_width=$((name_byte_count + padding_needed))
-
-            printf "%d. %-*s  %*s  |  Last: %s\n" "$index" "$printf_name_width" "$name_cell" "$max_size_width" "$size_cell" "$last_cell"
-            ((index++))
-        done
+        _uninstall_print_selected_summary "Selected ${selection_count} apps:"
 
         batch_uninstall_applications
 

@@ -4,9 +4,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -98,13 +101,19 @@ func measureInsightSize(ctx context.Context, path string) (int64, error) {
 }
 
 func measureInsightSizeWithPublication(ctx context.Context, path string, publication *scanPublication) (int64, error) {
-	home := os.Getenv("HOME")
-
-	if home != "" && path == filepath.Join(home, "Downloads") {
+	if isOldDownloadsOverviewPath(path) {
 		return measureOldDownloads(ctx, path, 90)
 	}
 
 	return measureOverviewSizeWithPublication(ctx, path, publication)
+}
+
+func isOldDownloadsOverviewPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	home := os.Getenv("HOME")
+	return home != "" && filepath.Clean(path) == filepath.Join(filepath.Clean(home), "Downloads")
 }
 
 // measureOldDownloads calculates total size of files in a directory
@@ -115,11 +124,14 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 	var failures scanFailures
 	cutoff := time.Now().AddDate(0, 0, -daysOld)
 	var total int64
+	var seen sync.Map
+	var oldDirs []string
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0, err
 	}
+	rootDevice := scanDeviceOf(dir)
 
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -138,16 +150,41 @@ func measureOldDownloads(ctx context.Context, dir string, daysOld int) (int64, e
 		}
 
 		if info.ModTime().Before(cutoff) {
+			fullPath := filepath.Join(dir, entry.Name())
 			if entry.IsDir() {
-				// Use du for directories.
-				size, err := getDirectorySizeFromDuWithExcludeAndIgnores(ctx, filepath.Join(dir, entry.Name()), "", nil, overviewDuTimeout)
-				failures.record(err)
-				total += size
+				// du -x on a mount point measures the mounted volume, which
+				// is not part of Downloads.
+				if rootDevice.isOtherDevice(fullPath, info) {
+					continue
+				}
+				oldDirs = append(oldDirs, fullPath)
 			} else {
-				total += info.Size()
+				// Count each visible aged loose hardlink and APFS clone once.
+				size, _ := countableFileSize(fullPath, info, &seen)
+				total += size
 			}
 		}
 	}
 
-	return total, failures.first
+	if len(oldDirs) > 0 && ctx.Err() == nil {
+		// Batch aged directories into one du -c invocation to avoid spawning a
+		// subprocess per folder and to deduplicate hardlinks across folders.
+		size, err := getDirectoriesSizeFromDu(ctx, dir, oldDirs, overviewDuTimeout)
+		if err != nil && errors.Is(err, syscall.E2BIG) && ctx.Err() == nil {
+			for _, oldDir := range oldDirs {
+				if ctx.Err() != nil {
+					failures.record(ctx.Err())
+					break
+				}
+				dirSize, dirErr := getDirectoryLogicalSizeWithExclude(ctx, oldDir, "", nil)
+				failures.record(dirErr)
+				total += dirSize
+			}
+		} else {
+			failures.record(err)
+			total += size
+		}
+	}
+
+	return total, failures.err()
 }

@@ -60,7 +60,10 @@ case "${1:-}" in
 		exit 0
 		;;
 	update)
-		exit 0
+		if [[ -n "${BREW_UPDATE_OUTPUT:-}" ]]; then
+			printf '%s\n' "$BREW_UPDATE_OUTPUT"
+		fi
+		exit "${BREW_UPDATE_STATUS:-0}"
 		;;
 	upgrade)
 		if [[ -n "${BREW_UPGRADE_OUTPUT:-}" ]]; then
@@ -586,6 +589,40 @@ SCRIPT
 	fi
 }
 
+@test "nightly commit lookup keeps the SHA from a large GitHub response" {
+	run /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/manage/update.sh"
+expected_commit="e31d46faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+commit_response_file="$HOME/large-commit.json"
+# The commit endpoint includes up to 300 file objects, each with another SHA
+# and a potentially large patch. Small responses can hide an early pipe close.
+{
+	printf '{\n  "sha": "%s",\n  "files": [\n' "$expected_commit"
+	for ((i = 0; i < 300; i++)); do
+		if [[ "$i" -gt 0 ]]; then printf ',\n'; fi
+		printf '    {\n      "sha": "%040d",\n      "filename": "file-%s",\n      "patch": "%16384s"\n    }' "$i" "$i" ''
+	done
+	printf '\n  ]\n}\n'
+} > "$commit_response_file"
+curl() { cat "$commit_response_file"; }
+mole_git_runs_quietly() {
+	touch "$HOME/git-fallback"
+	return 1
+}
+
+background_commit=$(get_latest_commit_from_github api-only)
+printf 'background=<%s>\n' "$background_commit"
+[[ "$background_commit" == "$expected_commit" ]] || exit 1
+explicit_commit=$(get_latest_commit_from_github)
+printf 'explicit=<%s>\n' "$explicit_commit"
+[[ "$explicit_commit" == "$expected_commit" ]] || exit 1
+[[ ! -e "$HOME/git-fallback" ]] || exit 1
+INNER
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "background nightly checks skip the git fallback while explicit lookups retain it" {
 	local fake_bin="$TEST_ROOT/fake-bin"
 	local curl_url_log="$TEST_ROOT/curl.urls"
@@ -1026,6 +1063,101 @@ EOF
 	[[ "$output" == *"[update] REBUILT Homebrew mole (updated to 9.9.9)"* ]]
 }
 
+@test "Homebrew update reads already installed from an upgrade output larger than a pipe buffer" {
+	run env HOME="$HOME/large-homebrew-noop" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/lib/core/common.sh"
+run_with_timeout() {
+	shift
+	case "$*" in
+		"brew upgrade mole")
+			printf 'Warning: mole 9.9.9 already installed\n'
+			# Over the 64KB pipe buffer: an echo piped into grep -q took SIGPIPE
+			# after the first match and pipefail read the match as absent.
+			awk 'BEGIN { for (i = 0; i < 70000; i++) print "==> filler line" }'
+			;;
+		"brew list --versions mole") printf 'mole 9.9.9\n' ;;
+	esac
+}
+update_via_homebrew "9.9.9" > "$HOME/update.out" 2>&1
+grep -F -e "Already on latest version" -e "Updated to" "$HOME/update.out"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"Already on latest version, 9.9.9"* ]] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" != *"Updated to"* ]]
+}
+
+@test "Ctrl-C stops a Homebrew update at once even with a timeout binary installed (#2121)" {
+	command -v perl > /dev/null || skip "perl is required"
+	local fakebin="$HOME/ctrlc-bin"
+	mkdir -p "$fakebin"
+	# Like gtimeout and /usr/bin/timeout: the command runs in a process group of
+	# its own, so a terminal Ctrl-C reaches neither the command nor the binary.
+	cat > "$fakebin/fake-timeout" << 'PERL'
+#!/usr/bin/perl
+use POSIX qw(setpgid);
+shift @ARGV if $ARGV[0] eq '-k';
+shift @ARGV;
+shift @ARGV;
+setpgid(0, 0);
+my $pid = fork();
+if ($pid == 0) { exec @ARGV; exit 127; }
+waitpid($pid, 0);
+exit($? >> 8);
+PERL
+	# shellcheck disable=SC2016  # The stub expands $MARKER when it runs.
+	printf '#!/bin/sh\ntouch "$MARKER"\nexec sleep 8\n' > "$fakebin/brew"
+	chmod +x "$fakebin/fake-timeout" "$fakebin/brew"
+
+	# A file, not a heredoc: the forked subshell would move the shared offset of
+	# a script read from stdin.
+	cat > "$fakebin/ctrlc.sh" << 'SCRIPT'
+mkdir -p "$HOME"
+set -m
+(
+	source "$PROJECT_ROOT/lib/core/common.sh"
+	MO_TIMEOUT_BIN="$FAKEBIN/fake-timeout"
+	update_via_homebrew "1.0.0"
+) &
+pid=$!
+set +m
+# Interrupt only once brew runs, after the trap is in place.
+for _ in $(seq 100); do [[ -e "$MARKER" ]] && break; sleep 0.05; done
+start=$SECONDS
+kill -INT -- -"$pid"
+wait "$pid"
+rc=$?
+echo "rc=$rc elapsed=$((SECONDS - start))"
+SCRIPT
+	run env HOME="$HOME/ctrlc-homebrew" PROJECT_ROOT="$PROJECT_ROOT" FAKEBIN="$fakebin" MARKER="$fakebin/brew-started" PATH="$fakebin:$PATH" /bin/bash --noprofile --norc "$fakebin/ctrlc.sh"
+
+	[[ "$output" =~ rc=130\ elapsed=([0-9]+) ]] || {
+		echo "$output"
+		return 1
+	}
+	[ "${BASH_REMATCH[1]}" -lt 5 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "Ctrl-C in a terminal stops a Homebrew update that holds the terminal (#2121)" {
+	command -v perl > /dev/null || skip "perl is required"
+	run python3 "$PROJECT_ROOT/tests/update_ctrlc_pty.py"
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
 @test "Homebrew update logs the change before an interruptible highlights fetch" {
 	run env HOME="$HOME/interrupted-highlights" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1095,6 +1227,60 @@ EOF
 	[[ "$output" == *"Homebrew upgrade failed"* ]] || return 1
 	[[ "$output" == *"The upgrade command was interrupted"* ]] || return 1
 	[[ "$output" != *"Updated to latest version"* ]]
+}
+
+@test "mo update does not report the latest version when brew update failed" {
+	local fake_brew_bin="$TEST_ROOT/homebrew/bin"
+	local fake_brew_mole="$TEST_ROOT/homebrew/Cellar/mole/9.9.9/bin/mole"
+	local brew_log="$TEST_ROOT/brew.log"
+
+	make_homebrew_shadow "$fake_brew_bin" "$fake_brew_mole"
+	: > "$brew_log"
+
+	# With HOMEBREW_NO_AUTO_UPDATE set, brew upgrade compares against the
+	# formula data it already has, so it says "already installed" offline.
+	run env \
+		HOME="$HOME" \
+		PATH="$fake_brew_bin:/usr/bin:/bin" \
+		BREW_LOG="$brew_log" \
+		BREW_UPDATE_OUTPUT="Error: Failed to download https://formulae.brew.sh/api/formula.jws.json" \
+		BREW_UPDATE_STATUS=1 \
+		BREW_UPGRADE_OUTPUT="Warning: mole 9.9.9 already installed" \
+		"$fake_brew_bin/mo" update
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"Already on latest version"* ]] || return 1
+	[[ "$output" == *"Could not refresh Homebrew"* ]] || return 1
+	[[ "$output" == *"Failed to download https://formulae.brew.sh/api/formula.jws.json"* ]] || return 1
+	[[ "$output" == *"then run mo update again"* ]] || return 1
+	# The stale-launcher repair still runs (it starts with brew --prefix).
+	grep -qx -- '--prefix' "$brew_log"
+}
+
+@test "mo update does not call an upgrade the latest version when brew update failed" {
+	local fake_brew_bin="$TEST_ROOT/homebrew/bin"
+	local fake_brew_mole="$TEST_ROOT/homebrew/Cellar/mole/9.9.9/bin/mole"
+	local brew_log="$TEST_ROOT/brew.log"
+
+	make_homebrew_shadow "$fake_brew_bin" "$fake_brew_mole"
+	: > "$brew_log"
+
+	# The formula data on disk is newer than the install, so the upgrade
+	# works, but a newer release may exist that brew could not fetch.
+	run env \
+		HOME="$HOME" \
+		PATH="$fake_brew_bin:/usr/bin:/bin" \
+		BREW_LOG="$brew_log" \
+		BREW_UPDATE_OUTPUT="Error: Failed to download https://formulae.brew.sh/api/formula.jws.json" \
+		BREW_UPDATE_STATUS=1 \
+		BREW_UPGRADE_OUTPUT="==> Upgrading mole" \
+		"$fake_brew_bin/mo" update
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" != *"Updated to latest version"* ]] || return 1
+	[[ "$output" == *"Updated to 9.9.9"* ]] || return 1
+	[[ "$output" == *"may not be the latest version"* ]] || return 1
+	[[ "$output" == *"Failed to download https://formulae.brew.sh/api/formula.jws.json"* ]]
 }
 
 @test "mo update never treats mixed failure output as already installed" {
@@ -2551,4 +2737,54 @@ out=$(mole_print_release_highlights 9.8.7)
 [[ ! -e "$HOME/fetched" ]] || exit 1
 SCRIPT
  [ "$status" -eq 0 ]
+}
+
+@test "update keeps a relative Cellar link under a custom prefix out of manual installation" {
+	local prefix="$TEST_ROOT/custom brew"
+	mkdir -p "$prefix/bin" "$prefix/Cellar/mole/9.9.9/bin"
+	touch "$prefix/Cellar/mole/9.9.9/bin/mole"
+	ln -s ../Cellar/mole/9.9.9/bin/mole "$prefix/bin/mole"
+
+	run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_ENTRY_SCRIPT="$prefix/bin/mole" /bin/bash <<'EOF'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/manage/update.sh"
+VERSION=9.9.9
+brew_mole_formula_installed() { return 1; }
+update_via_homebrew() { echo "BREW $1"; }
+resolve_latest_stable_version() { touch "$HOME/manual"; return 1; }
+update_mole
+EOF
+	[ "$status" -eq 0 ]
+	[ "$output" = "BREW 9.9.9" ]
+	[ ! -e "$HOME/manual" ]
+}
+
+@test "update discards partial installers after curl retries without running them or self-healing" {
+	touch "$HOME/mole"
+	run env PROJECT_ROOT="$PROJECT_ROOT" MOLE_ENTRY_SCRIPT="$HOME/mole" /bin/bash <<'EOF'
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/manage/update.sh"
+VERSION=1.0.0
+SCRIPT_DIR="$HOME"
+resolve_latest_stable_version() { echo 2.0.0; }
+get_install_channel() { echo stable; }
+sleep() { :; }
+mktemp_file() { echo "$HOME/staged"; }
+curl() {
+    printf '%s\n' "$*" >> "$HOME/attempts"
+    [[ "${!#}" == "$HOME/staged" ]] || return 22
+    printf '#!/bin/bash\ntouch "$HOME/ran"\n' > "$HOME/staged"
+    return 18
+}
+update_install_requires_sudo() { touch "$HOME/auth-check"; return 1; }
+_update_self_heal_reinstall() { touch "$HOME/heal"; return 1; }
+update_mole
+EOF
+	[ "$status" -eq 1 ]
+	[[ "$output" == *"curl error: 18"* ]] || return 1
+	[ "$(grep -c '/V2.0.0/install.sh' "$HOME/attempts")" -eq 3 ]
+	[ ! -e "$HOME/staged" ]
+	[ ! -e "$HOME/ran" ]
+	[ ! -e "$HOME/auth-check" ]
+	[ ! -e "$HOME/heal" ]
 }

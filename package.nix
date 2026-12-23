@@ -29,10 +29,11 @@ buildGo126Module {
       ./lib
       ./mole
       ./mo
+      ./appfiles.json
     ];
   };
 
-  vendorHash = "sha256-OQ7QTSuulopAS+2Jet2roZVGPMXgJUav73du+MJlt6o=";
+  vendorHash = "sha256-L5T76VHAocTxInZU6fTCMcjo9x0bqVBCSRuZ2QzHTug=";
 
   subPackages = [
     "cmd/analyze"
@@ -58,6 +59,8 @@ buildGo126Module {
     cp -r bin/*.sh $out/share/mole/bin/
     cp -r lib/* $out/share/mole/lib/
     cp mole mo $out/share/mole/
+    mkdir -p $out/share/appfiles
+    cp appfiles.json $out/share/appfiles/mole.json
     chmod +x $out/share/mole/mole $out/share/mole/mo $out/share/mole/bin/*.sh
 
     # Pin SCRIPT_DIR so mole reliably finds its lib and bin resources regardless of how it is invoked

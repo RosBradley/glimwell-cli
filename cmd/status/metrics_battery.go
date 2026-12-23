@@ -26,6 +26,14 @@ var (
 )
 
 func collectBatteries() (batts []BatteryStatus, err error) {
+	return collectBatteriesWith(nil)
+}
+
+func collectBatteriesWith(sb *smartBatteryReader) (batts []BatteryStatus, err error) {
+	return collectBatteriesWithProfiler(sb, nil)
+}
+
+func collectBatteriesWithProfiler(sb *smartBatteryReader, dp *displaysProfilerReader) (batts []BatteryStatus, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			// Swallow panics to keep UI alive.
@@ -39,7 +47,7 @@ func collectBatteries() (batts []BatteryStatus, err error) {
 		defer cancel()
 		if out, err := runCmd(ctx, "pmset", "-g", "batt"); err == nil {
 			// Health/cycles/capacity from AppleSmartBattery and cached system_profiler.
-			health, cycles, capacity := getCachedPowerData()
+			health, cycles, capacity := getCachedPowerDataWith(sb, dp)
 			if batts := parsePMSet(out, health, cycles, capacity); len(batts) > 0 {
 				return batts, nil
 			}
@@ -75,9 +83,9 @@ func collectBatteries() (batts []BatteryStatus, err error) {
 
 func parsePMSet(raw string, health string, cycles int, capacity int) []BatteryStatus {
 	var out []BatteryStatus
-	var timeLeft string
 
 	for line := range strings.Lines(raw) {
+		var timeLeft string
 		// Time remaining.
 		if strings.Contains(line, "remaining") {
 			parts := strings.Fields(line)
@@ -105,6 +113,12 @@ func parsePMSet(raw string, health string, cycles int, capacity int) []BatterySt
 					found = true
 					if i+1 < len(fields) {
 						status = strings.TrimSuffix(fields[i+1], ";")
+						// Preserve multi-word states such as "AC attached".
+						if _, rest, ok := strings.Cut(line, "%;"); ok {
+							if state, _, complete := strings.Cut(rest, ";"); complete && strings.TrimSpace(state) != "" {
+								status = strings.TrimSpace(state)
+							}
+						}
 					}
 				}
 				break
@@ -114,27 +128,36 @@ func parsePMSet(raw string, health string, cycles int, capacity int) []BatterySt
 			continue
 		}
 
-		out = append(out, BatteryStatus{
-			Percent:    percent,
-			Status:     status,
-			TimeLeft:   timeLeft,
-			Health:     health,
-			CycleCount: cycles,
-			Capacity:   capacity,
-		})
+		batt := BatteryStatus{
+			Percent:  percent,
+			Status:   status,
+			TimeLeft: timeLeft,
+		}
+		// Health, cycle count, and max capacity come from the Mac's internal
+		// battery probes and must not be copied onto external UPS entries.
+		if strings.HasPrefix(strings.TrimLeft(line, " \t-"), "InternalBattery") {
+			batt.Health = health
+			batt.CycleCount = cycles
+			batt.Capacity = capacity
+		}
+		out = append(out, batt)
 	}
 	return out
 }
 
 // getCachedPowerData returns condition, cycles, and capacity from macOS power sources.
-func getCachedPowerData() (health string, cycles int, capacity int) {
-	health, cycles, capacity = getCachedSystemPowerData()
-	ioregCycles, ioregCapacity := getAppleSmartBatteryHealthData()
+func getCachedPowerData(sb *smartBatteryReader) (health string, cycles int, capacity int) {
+	return getCachedPowerDataWith(sb, nil)
+}
+
+func getCachedPowerDataWith(sb *smartBatteryReader, dp *displaysProfilerReader) (health string, cycles int, capacity int) {
+	health, cycles, capacity = getCachedSystemPowerDataWith(dp)
+	ioregCycles, ioregCapacity := getAppleSmartBatteryHealthData(sb)
 	return mergeBatteryHealthData(health, cycles, capacity, ioregCycles, ioregCapacity)
 }
 
-func getCachedSystemPowerData() (health string, cycles int, capacity int) {
-	if out := getSystemPowerJSONOutput(); out != "" {
+func getCachedSystemPowerDataWith(dp *displaysProfilerReader) (health string, cycles int, capacity int) {
+	if out := getSystemPowerJSONOutputWith(dp); out != "" {
 		if health, cycles, capacity, ok := parseSystemPowerJSON(out); ok {
 			return health, cycles, capacity
 		}
@@ -218,15 +241,32 @@ func parsePercentInt(raw string) int {
 	return value
 }
 
-func getAppleSmartBatteryHealthData() (cycles int, capacity int) {
+type smartBatteryReader struct {
+	once sync.Once
+	out  string
+	err  error
+}
+
+func (r *smartBatteryReader) read() (string, error) {
+	if r == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		return runCmd(ctx, "ioreg", "-rn", "AppleSmartBattery")
+	}
+	r.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		r.out, r.err = runCmd(ctx, "ioreg", "-rn", "AppleSmartBattery")
+	})
+	return r.out, r.err
+}
+
+func getAppleSmartBatteryHealthData(sb *smartBatteryReader) (cycles int, capacity int) {
 	if runtime.GOOS != "darwin" || !commandExists("ioreg") {
 		return 0, 0
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-
-	out, err := runCmd(ctx, "ioreg", "-rn", "AppleSmartBattery")
+	out, err := sb.read()
 	if err != nil {
 		return 0, 0
 	}
@@ -295,24 +335,51 @@ func batteryHealthPercent(design, nominal, rawMax int) int {
 	return int(pct)
 }
 
-func getSystemPowerJSONOutput() string {
+func powerJSONCacheExpired(now time.Time) bool {
+	powerCacheMu.Lock()
+	defer powerCacheMu.Unlock()
+	return cachedPowerJSON == "" || now.Sub(lastPowerJSONAt) >= powerCacheTTL
+}
+
+func getSystemPowerJSONOutputWith(dp *displaysProfilerReader) string {
 	if runtime.GOOS != "darwin" {
 		return ""
 	}
 
 	powerCacheMu.Lock()
-	defer powerCacheMu.Unlock()
-
 	now := time.Now()
+	if cachedPowerJSON != "" && now.Sub(lastPowerJSONAt) < powerCacheTTL {
+		out := cachedPowerJSON
+		powerCacheMu.Unlock()
+		return out
+	}
+	powerCacheMu.Unlock()
+
+	// Read the shared batch outside powerCacheMu so concurrent battery/thermal
+	// callers block on dp.once rather than holding the cache lock.
+	var out string
+	if dp != nil {
+		if sec, ok := dp.sectionJSON("SPPowerDataType"); ok {
+			out = sec
+		}
+	}
+
+	powerCacheMu.Lock()
+	defer powerCacheMu.Unlock()
+	now = time.Now()
 	if cachedPowerJSON != "" && now.Sub(lastPowerJSONAt) < powerCacheTTL {
 		return cachedPowerJSON
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	out, err := runCmd(ctx, "system_profiler", "SPPowerDataType", "-json")
-	if err == nil {
+	if out == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var err error
+		out, err = runCmd(ctx, "system_profiler", "SPPowerDataType", "-json")
+		if err != nil {
+			return cachedPowerJSON
+		}
+	}
+	if out != "" {
 		cachedPowerJSON = out
 		lastPowerJSONAt = now
 	}
@@ -344,34 +411,52 @@ func getSystemPowerOutput() string {
 }
 
 func collectThermal() ThermalStatus {
+	return collectThermalWith(nil)
+}
+
+func parseSystemPowerFanSpeed(raw string) int {
+	for line := range strings.Lines(raw) {
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "fan") && strings.Contains(lower, "speed") {
+			if _, after, found := strings.Cut(line, ":"); found {
+				numStr := strings.TrimSpace(after)
+				numStr = strings.Trim(numStr, `",`)
+				numStr, _, _ = strings.Cut(numStr, " ")
+				if speed, err := strconv.Atoi(numStr); err == nil {
+					return speed
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func collectThermalWith(sb *smartBatteryReader) ThermalStatus {
+	return collectThermalWithProfiler(sb, nil)
+}
+
+func collectThermalWithProfiler(sb *smartBatteryReader, dp *displaysProfilerReader) ThermalStatus {
 	if runtime.GOOS != "darwin" {
 		return ThermalStatus{}
 	}
 
 	var thermal ThermalStatus
 
-	// Fan info from cached system_profiler.
-	out := getSystemPowerOutput()
+	// Fan info from cached system_profiler (reuse JSON payload before text fallback).
+	out := getSystemPowerJSONOutputWith(dp)
+	if out == "" {
+		out = getSystemPowerOutput()
+	}
 	if out != "" {
-		for line := range strings.Lines(out) {
-			lower := strings.ToLower(line)
-			if strings.Contains(lower, "fan") && strings.Contains(lower, "speed") {
-				if _, after, found := strings.Cut(line, ":"); found {
-					numStr := strings.TrimSpace(after)
-					numStr, _, _ = strings.Cut(numStr, " ")
-					thermal.FanSpeed, _ = strconv.Atoi(numStr)
-				}
-			}
-		}
+		thermal.FanSpeed = parseSystemPowerFanSpeed(out)
 	}
 
-	// Power metrics from ioreg (fast, real-time).
-	ctxPower, cancelPower := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancelPower()
-	if out, err := runCmd(ctxPower, "ioreg", "-rn", "AppleSmartBattery"); err == nil {
+	// Power telemetry can persist for a minute on a desktop Mac.
+	if out, err := sb.read(); err == nil {
 		powerThermal := parseAppleSmartBatteryThermal(out)
 		thermal.BatteryTemp = powerThermal.BatteryTemp
 		thermal.SystemPower = powerThermal.SystemPower
+		thermal.probeDesktopPower = powerThermal.probeDesktopPower
 		thermal.AdapterPower = powerThermal.AdapterPower
 		thermal.BatteryPower = powerThermal.BatteryPower
 	}
@@ -395,12 +480,19 @@ func collectThermal() ThermalStatus {
 func parseAppleSmartBatteryThermal(out string) ThermalStatus {
 	var thermal ThermalStatus
 	var (
-		voltageMV  float64
-		amperageMA float64
+		voltageMV      float64
+		amperageMA     float64
+		inputVoltageMV float64
+		inputCurrentMA float64
+		batteryAbsent  bool
 	)
 
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
+
+		if installed, found := ioRegValueForKey(line, "BatteryInstalled"); found {
+			batteryAbsent = installed == "No"
+		}
 
 		// AppleSmartBattery reports battery temperature in centi-degrees Celsius.
 		if tempRaw, found := parseIORegFloatValue(line, "Temperature"); found && tempRaw > 0 {
@@ -432,6 +524,13 @@ func parseAppleSmartBatteryThermal(out string) ThermalStatus {
 			}
 		}
 
+		if voltage, found := parseIORegFloatValue(line, "SystemVoltageIn"); found && voltage > 0 {
+			inputVoltageMV = voltage
+		}
+		if current, found := parseIORegFloatValue(line, "SystemCurrentIn"); found && current > 0 {
+			inputCurrentMA = current
+		}
+
 		// Battery power (mW -> W, positive = discharging, negative = charging).
 		if powerMW, found := parseIORegSignedNumber(line, "BatteryPower"); found {
 			setBatteryPowerMW(&thermal, powerMW)
@@ -449,6 +548,13 @@ func parseAppleSmartBatteryThermal(out string) ThermalStatus {
 		if amperage, found := parseIORegSignedNumber(line, "Amperage"); found && amperage != 0 && amperageMA == 0 {
 			amperageMA = amperage
 		}
+	}
+
+	// On batteryless desktops, prefer a fresh SMC reading on each snapshot
+	// when there is no direct wattage. Keep the registry V/I as a fallback.
+	thermal.probeDesktopPower = batteryAbsent && thermal.SystemPower == 0
+	if thermal.SystemPower == 0 && inputVoltageMV > 0 && inputCurrentMA > 0 {
+		setSystemPowerMW(&thermal, inputVoltageMV*inputCurrentMA/1000.0)
 	}
 
 	if thermal.BatteryPower == 0 && voltageMV > 0 && amperageMA != 0 {

@@ -694,7 +694,7 @@ for group in clean_communication_apps clean_dingtalk clean_ai_apps clean_design_
     clean_video_players clean_download_managers clean_gaming_platforms \
     clean_translation_apps clean_screenshot_tools clean_email_clients clean_task_apps \
     clean_shell_utils clean_system_utils clean_note_apps clean_launcher_apps \
-    clean_remote_desktop; do
+    clean_remote_desktop clean_update_package_leftovers; do
     eval "$group() { echo GROUP; }"
 done
 clean_user_gui_applications
@@ -708,8 +708,8 @@ EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     local first_run
     first_run=$(printf '%s\n' "$output" | sed -n '1,/^RC=/p' | tr '\n' ' ')
-    # Twenty groups, each one preceded by its own spinner start, then one stop.
-    [ "$(printf '%s\n' "$output" | sed -n '1,/^RC=/p' | grep -c '^START$')" -eq 20 ] || { echo "$first_run"; return 1; }
+    # Twenty-one groups, each one preceded by its own spinner start, then one stop.
+    [ "$(printf '%s\n' "$output" | sed -n '1,/^RC=/p' | grep -c '^START$')" -eq 21 ] || { echo "$first_run"; return 1; }
     [[ "$first_run" != *"GROUP GROUP"* ]] || { echo "$first_run"; return 1; }
     [[ "$first_run" == *"GROUP STOP RC=0"* ]] || { echo "$first_run"; return 1; }
     # A cancelled download-manager group still stops the spinner and returns its status.
@@ -762,7 +762,7 @@ EOF
     [[ "$output" != *"importcache3"* ]] || return 1
     [[ "$output" != *"AigcMaterailCache"* ]] || return 1
     [[ "$output" != *"agencycache"* ]] || return 1
-    [[ "$output" != *"Projects"* ]] || return 1
+    [[ "$output" != *"User Data/Projects"* ]] || return 1
 }
 
 @test "jianying_pro_is_running ignores the resident menu-bar tray helper" {
@@ -939,14 +939,142 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
-safe_clean() { echo "$2"; }
+safe_clean() { echo "${!#}"; }
 pgrep() { return 1; }
 clean_design_tools
 EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"Sketch cache"* ]] || return 1
-    [[ "$output" == *"Figma cache"* ]]
+    [[ "$output" == *"Figma cache"* ]] || return 1
+    # Desktop, agent and profile caches are one Figma row.
+    [[ "$(grep -c '^Figma' <<< "$output")" == 1 ]]
+}
+
+@test "clean_figma_desktop_caches targets all profile cache leaves and preserves state" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+rm -rf "$HOME/Library/Application Support/Figma"
+profile_dir="$HOME/Library/Application Support/Figma/DesktopProfile/v43"
+mkdir -p "$profile_dir/Cache"
+mkdir -p "$profile_dir/Code Cache/js"
+mkdir -p "$profile_dir/GPUCache"
+mkdir -p "$profile_dir/DawnGraphiteCache"
+mkdir -p "$profile_dir/DawnWebGPUCache"
+# Siblings that must survive.
+mkdir -p "$profile_dir/Cookies"
+mkdir -p "$profile_dir/Local Storage"
+mkdir -p "$profile_dir/IndexedDB"
+touch "$profile_dir/Preferences"
+touch "$profile_dir/settings.json"
+touch "$HOME/Library/Application Support/Figma/desktop_state.json"
+
+touch "$profile_dir/Cache/data_0"
+touch "$profile_dir/Code Cache/js/code_0"
+touch "$profile_dir/GPUCache/data_0"
+touch "$profile_dir/DawnGraphiteCache/data_0"
+touch "$profile_dir/DawnWebGPUCache/data_0"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+pgrep() { return 1; }
+safe_clean() {
+    local arg
+    for arg in "$@"; do
+        printf 'CLEAN:%s\n' "$arg"
+    done
+}
+clean_figma_desktop_caches
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    local pbase="$HOME/Library/Application Support/Figma/DesktopProfile/v43"
+    [[ "$output" == *"CLEAN:$pbase/Cache/data_0"* ]] || return 1
+    [[ "$output" == *"CLEAN:$pbase/Code Cache/js"* ]] || return 1
+    [[ "$output" == *"CLEAN:$pbase/GPUCache/data_0"* ]] || return 1
+    [[ "$output" == *"CLEAN:$pbase/DawnGraphiteCache/data_0"* ]] || return 1
+    [[ "$output" == *"CLEAN:$pbase/DawnWebGPUCache/data_0"* ]] || return 1
+    [[ "$output" == *"CLEAN:Figma cache"* ]] || return 1
+    [[ "$output" != *"Cookies"* ]] || return 1
+    [[ "$output" != *"Local Storage"* ]] || return 1
+    [[ "$output" != *"IndexedDB"* ]] || return 1
+    [[ "$output" != *"Preferences"* ]] || return 1
+    [[ "$output" != *"settings.json"* ]] || return 1
+    [[ "$output" != *"desktop_state.json"* ]]
+}
+
+@test "clean_figma_desktop_caches defers while Figma is running" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+rm -rf "$HOME/Library/Application Support/Figma"
+profile_dir="$HOME/Library/Application Support/Figma/DesktopProfile/v43"
+mkdir -p "$profile_dir/Cache"
+touch "$profile_dir/Cache/data_0"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+pgrep() { return 0; }
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean() { echo "CLEAN:$*"; }
+clean_figma_desktop_caches
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"DEFER:Figma"* ]] || return 1
+    [[ "$output" != *"CLEAN:"* ]]
+}
+
+@test "clean_figma_desktop_caches refuses symlinked profile root and symlinked leaves" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+rm -rf "$HOME/Library/Application Support/Figma"
+external_root="$HOME/external_figma"
+rm -rf "$external_root"
+mkdir -p "$external_root/v43/Cache"
+touch "$external_root/v43/Cache/data_0"
+
+mkdir -p "$HOME/Library/Application Support/Figma"
+ln -s "$external_root" "$HOME/Library/Application Support/Figma/DesktopProfile"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+pgrep() { return 1; }
+debug_log() { printf 'DEBUG:%s\n' "$*"; }
+safe_clean() { printf 'CLEAN:%s\n' "$*"; }
+clean_figma_desktop_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEBUG:Refusing symlinked Figma profile root"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"v43"* ]]
+}
+
+@test "Figma DesktopProfile cache targets are not blocked by data protection policy" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+profile_dir="$HOME/Library/Application Support/Figma/DesktopProfile/v43"
+mkdir -p "$profile_dir/Cache" "$profile_dir/Code Cache" "$profile_dir/GPUCache" \
+    "$profile_dir/DawnGraphiteCache" "$profile_dir/DawnWebGPUCache"
+touch "$profile_dir/Cache/data_0" "$profile_dir/Code Cache/code_0" "$profile_dir/GPUCache/data_0" \
+    "$profile_dir/DawnGraphiteCache/data_0" "$profile_dir/DawnWebGPUCache/data_0"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+for target in "$profile_dir/Cache/data_0" \
+              "$profile_dir/Code Cache/code_0" \
+              "$profile_dir/GPUCache/data_0" \
+              "$profile_dir/DawnGraphiteCache/data_0" \
+              "$profile_dir/DawnWebGPUCache/data_0"; do
+    if should_protect_path "$target"; then
+        echo "BLOCKED_PROTECTION:$target"
+        exit 1
+    fi
+    validate_path_for_deletion "$target"
+done
+echo "ALL_TARGETS_VALIDATED"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ALL_TARGETS_VALIDATED"* ]]
 }
 
 # Adobe's video apps read and write Common/Media Cache Files while open, and
@@ -1125,13 +1253,14 @@ mkdir -p ~/Library/Application\ Support/Microsoft/Teams
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
 pgrep() { return 1; }
-safe_clean() { echo "$2"; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
 clean_communication_apps
 EOF
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Microsoft Teams legacy cache"* ]] || return 1
-    [[ "$output" == *"Microsoft Teams legacy logs"* ]]
+    [[ "$output" == *"/Microsoft/Teams/Cache/"*"|Microsoft Teams legacy cache"* ]] || return 1
+    [[ "$output" == *"/Microsoft/Teams/logs/"*"|Microsoft Teams legacy cache"* ]] || return 1
+    [[ "$(grep -c '^CALL:Microsoft Teams legacy' <<< "$output")" == 1 ]]
 }
 
 @test "clean_communication_apps cleans Vesktop session caches only while Vesktop is not running" {
@@ -1322,6 +1451,64 @@ EOF
     [[ "$output" != *"ScriptCache"* ]] || return 1
     [[ "$output" != *"Database"* ]] || return 1
     [[ "$output" != *"Local Storage"* ]]
+}
+
+@test "clean_notion_partition_disk_caches targets Cache and Code Cache in every partition" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+partitions="$HOME/Library/Application Support/Notion/Partitions"
+mkdir -p "$partitions/notion/Cache/Cache_Data"
+mkdir -p "$partitions/notion/Code Cache/js"
+# Siblings that must survive.
+mkdir -p "$partitions/notion/Cookies"
+mkdir -p "$partitions/notion/Local Storage"
+mkdir -p "$partitions/notion/IndexedDB"
+touch "$partitions/notion/Cache/Cache_Data/f_0001"
+touch "$partitions/notion/Code Cache/js/bytecode"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+notion_running() { return 1; }
+safe_clean() {
+    local arg
+    for arg in "$@"; do
+        printf 'CLEAN:%s\n' "$arg"
+    done
+    printf 'FINAL:%s\n' "${_MOLE_SAFE_REMOVE_FINAL_GUARD:-none}"
+}
+clean_notion_partition_disk_caches
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    # The owner is asked again inside safe_remove, not only before the batch.
+    [[ "$output" == *"FINAL:_notion_service_worker_delete_guard_allows"* ]] || return 1
+    local base="$HOME/Library/Application Support/Notion/Partitions"
+    [[ "$output" == *"CLEAN:$base/notion/Cache/Cache_Data"* ]] || return 1
+    [[ "$output" == *"CLEAN:$base/notion/Code Cache/js"* ]] || return 1
+    [[ "$output" == *"CLEAN:Notion web cache"* ]] || return 1
+    [[ "$output" != *"Cookies"* ]] || return 1
+    [[ "$output" != *"Local Storage"* ]] || return 1
+    [[ "$output" != *"IndexedDB"* ]]
+}
+
+@test "clean_notion_partition_disk_caches defers while Notion is running" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+partitions="$HOME/Library/Application Support/Notion/Partitions"
+mkdir -p "$partitions/notion/Cache/Cache_Data"
+touch "$partitions/notion/Cache/Cache_Data/f_0001"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+notion_running() { return 0; }
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean() { echo "CLEAN:$*"; }
+clean_notion_partition_disk_caches
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"DEFER:Notion"* ]] || return 1
+    [[ "$output" != *"CLEAN:"* ]]
 }
 
 @test "clean_notion_service_worker_caches defers every partition while Notion is running" {
@@ -1637,7 +1824,9 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
-safe_clean() { echo "CLEAN:$1|$2"; }
+# A host that runs the editor must not change what this case sees.
+pgrep() { return 1; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
 clean_code_editors
 EOF
 
@@ -1648,6 +1837,8 @@ EOF
     [[ "$output" != *"$HOME/Library/Application Support/Zed/db"* ]] || return 1
     [[ "$output" != *"node-v24.11.0-darwin-arm64/bin"* ]] || return 1
     [[ "$output" == *"Zed logs"* ]] || return 1
+    [[ "$(grep -c '^CALL:Zed npm cache' <<< "$output")" == 1 ]] || return 1
+    [[ "$(grep -c '^CALL:VS Code cache' <<< "$output")" == 1 ]]
 }
 
 @test "clean_code_editors includes VS Code WebStorage CacheStorage only" {
@@ -1660,12 +1851,12 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
 pgrep() { return 1; }
-safe_clean() { echo "CLEAN:$1|$2"; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
 clean_code_editors
 EOF
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"CLEAN:$HOME/Library/Application Support/Code/WebStorage/29/CacheStorage/uuid-1|VS Code webview cache"* ]] || return 1
+    [[ "$output" == *"CLEAN:$HOME/Library/Application Support/Code/WebStorage/29/CacheStorage/uuid-1|VS Code cache"* ]] || return 1
     [[ "$output" != *"Local Storage"* ]] || return 1
     [[ "$output" != *"QuotaManager"* ]]
 }
@@ -2014,6 +2205,8 @@ JSON
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+# A host that runs the editor must not change what this case sees.
+pgrep() { return 1; }
 safe_clean() { echo "$2"; }
 clean_code_editors
 EOF
@@ -2030,14 +2223,17 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
-safe_clean() { echo "$2"; }
+# A host that runs the editor must not change what this case sees.
+pgrep() { return 1; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
 clean_code_editors
 EOF
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"CodeBuddy CN cache"* ]] || return 1
-    [[ "$output" == *"CodeBuddy CN logs"* ]] || return 1
-    [[ "$output" == *"CodeBuddy CN GPU cache"* ]]
+    [[ "$output" == *"/CodeBuddy CN/Cache/"*"|CodeBuddy CN cache"* ]] || return 1
+    [[ "$output" == *"/CodeBuddy CN/logs/"*"|CodeBuddy CN cache"* ]] || return 1
+    [[ "$output" == *"/CodeBuddy CN/GPUCache/"*"|CodeBuddy CN cache"* ]] || return 1
+    [[ "$(grep -c '^CALL:CodeBuddy CN' <<< "$output")" == 1 ]]
 }
 
 @test "clean_code_editors skips CodeBuddy when directories are absent" {
@@ -2053,6 +2249,111 @@ EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" != *"CodeBuddy"* ]]
+}
+
+@test "Electron app caches clean in one call per app" {
+    local case_home="$HOME/one-call-per-app"
+    local app_support="$case_home/Library/Application Support"
+    mkdir -p "$app_support/vesktop/sessionData/Cache" "$app_support/mihomo-party/Cache" \
+        "$app_support/Antigravity/Cache" "$app_support/Filo/production/Cache" \
+        "$app_support/Claude/Cache" "$app_support/Qoder/Cache"
+
+    run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+pgrep() { return 1; }
+safe_clean() { echo "CALL:${!#}"; }
+safe_find_delete() { :; }
+note_activity() { :; }
+clean_service_worker_cache() { :; }
+clean_codex_runtimes() { :; }
+clean_codex_desktop_staging() { :; }
+clean_codex_desktop_caches() { :; }
+clean_codex_cli() { :; }
+clean_antigravity_caches() { :; }
+clean_communication_apps
+clean_system_utils
+clean_dev_misc
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local label
+    local app
+    # Count every row the app prints, so a split back into per-folder rows fails.
+    for app in Vesktop mihomo-party Antigravity Filo Claude Qoder; do
+        [[ "$(grep -c "^CALL:$app " <<< "$output")" == 1 ]] || { echo "ROWS:$app"; return 1; }
+        [[ "$output" == *"CALL:$app cache"* ]] || { echo "LABEL:$app"; return 1; }
+    done
+}
+
+@test "clean_code_editors includes Cursor caches when directory exists" {
+    mkdir -p "$HOME/Library/Application Support/Cursor"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+# A host that runs the editor must not change what this case sees.
+pgrep() { return 1; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
+clean_code_editors
+EOF
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"/Cursor/Cache/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/CachedData/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/CachedExtensionVSIXs/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/Code Cache/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/GPUCache/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/DawnGraphiteCache/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/DawnWebGPUCache/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/logs/"*"|Cursor cache"* ]] || return 1
+    [[ "$output" == *"/Cursor/WebStorage/"*"|Cursor cache"* ]] || return 1
+    # One call, so the editor reads as one row however many leaves it has.
+    [[ "$(grep -c '^CALL:Cursor' <<< "$output")" == 1 ]]
+}
+
+@test "clean_code_editors skips Cursor when directory is absent" {
+    rm -rf "$HOME/Library/Application Support/Cursor"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+safe_clean() { echo "$2"; }
+clean_code_editors
+EOF
+
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"Cursor"* ]]
+}
+
+@test "Cursor editor cache targets are not blocked by data protection policy" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+source "$PROJECT_ROOT/lib/core/file_ops.sh"
+
+cursor_root="$HOME/Library/Application Support/Cursor"
+mkdir -p "$cursor_root/Cache" "$cursor_root/CachedData" "$cursor_root/GPUCache" "$cursor_root/logs"
+touch "$cursor_root/Cache/data" "$cursor_root/CachedData/cache_entry" "$cursor_root/GPUCache/shader" "$cursor_root/logs/renderer.log"
+
+for target in "$cursor_root/Cache/data" "$cursor_root/CachedData/cache_entry" "$cursor_root/GPUCache/shader" "$cursor_root/logs/renderer.log"; do
+    if should_protect_path "$target"; then
+        echo "PROTECTED:$target"
+        exit 1
+    fi
+    if ! validate_path_for_deletion "$target"; then
+        echo "VALIDATE_FAILED:$target"
+        exit 1
+    fi
+done
+EOF
+
+    [ "$status" -eq 0 ]
 }
 
 @test "clean_media_players includes QQ Music Mac container caches" {
@@ -2226,7 +2527,7 @@ EOF
 }
 
 @test "Xcode DerivedData cleanup keeps deleting through a size timeout and stops on a signal" {
-    # Sizing only feeds the freed total (bugs reference, section 15): a timeout
+    # Sizing only feeds the freed total (weekly-audit shell-and-test-pitfalls.md, section 15): a timeout
     # leaves the project eligible and marks the total partial, a signal stops
     # the run before any deletion.
     local isolated_home="$HOME/xcode-derived-timeout"
@@ -2814,6 +3115,20 @@ INNER
     [[ -d "$old" ]]
 }
 
+# Bind the same candidate identity for each race, before any probe runs.
+setup_fusion_guard() {
+    local root="$1" active="$2" candidate="$3"
+    _mole_snapshot_path_identity "$candidate"
+    _MOLE_AUTODESK_FUSION_GUARD_ROOT="$root"
+    _MOLE_AUTODESK_FUSION_GUARD_CURRENT_DIR="$active"
+    _MOLE_AUTODESK_FUSION_GUARD_CURRENT_VERSION="2.0.200"
+    _MOLE_AUTODESK_FUSION_GUARD_DEADLINE=$((SECONDS + 10))
+    _MOLE_AUTODESK_FUSION_GUARD_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
+    _MOLE_AUTODESK_FUSION_GUARD_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
+    _MOLE_AUTODESK_FUSION_GUARD_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+}
+export -f setup_fusion_guard
+
 @test "Autodesk Fusion final guard catches the streamer starting during metadata probes" {
     local prod="$HOME/Library/Application Support/Autodesk/webdeploy/production"
     rm -rf "$HOME/Library/Application Support/Autodesk"
@@ -2837,14 +3152,7 @@ _autodesk_fusion_resolve_current_version() {
     _MOLE_AUTODESK_FUSION_RESOLVED_VERSION="2.0.200"
     : > "$marker"
 }
-_mole_snapshot_path_identity "$old"
-_MOLE_AUTODESK_FUSION_GUARD_ROOT="$prod"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_DIR="$current"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_VERSION="2.0.200"
-_MOLE_AUTODESK_FUSION_GUARD_DEADLINE=$((SECONDS + 10))
-_MOLE_AUTODESK_FUSION_GUARD_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
-_MOLE_AUTODESK_FUSION_GUARD_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
-_MOLE_AUTODESK_FUSION_GUARD_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+setup_fusion_guard "$prod" "$current" "$old"
 set +e
 _autodesk_fusion_delete_guard_allows "$old"
 guard_rc=$?
@@ -2894,14 +3202,7 @@ run_with_timeout() {
     fi
     "$@"
 }
-_mole_snapshot_path_identity "$old"
-_MOLE_AUTODESK_FUSION_GUARD_ROOT="$prod"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_DIR="$current"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_VERSION="2.0.200"
-_MOLE_AUTODESK_FUSION_GUARD_DEADLINE=$((SECONDS + 10))
-_MOLE_AUTODESK_FUSION_GUARD_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
-_MOLE_AUTODESK_FUSION_GUARD_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
-_MOLE_AUTODESK_FUSION_GUARD_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+setup_fusion_guard "$prod" "$current" "$old"
 set +e
 _autodesk_fusion_delete_guard_allows "$old"
 guard_rc=$?
@@ -2945,14 +3246,7 @@ autodesk_cache_process_state() {
     fi
     return 1
 }
-_mole_snapshot_path_identity "$old"
-_MOLE_AUTODESK_FUSION_GUARD_ROOT="$prod"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_DIR="$current"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_VERSION="2.0.200"
-_MOLE_AUTODESK_FUSION_GUARD_DEADLINE=$((SECONDS + 10))
-_MOLE_AUTODESK_FUSION_GUARD_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
-_MOLE_AUTODESK_FUSION_GUARD_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
-_MOLE_AUTODESK_FUSION_GUARD_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+setup_fusion_guard "$prod" "$current" "$old"
 set +e
 _autodesk_fusion_delete_guard_allows "$old"
 guard_rc=$?
@@ -3003,14 +3297,7 @@ run_with_timeout() {
     fi
     "$@"
 }
-_mole_snapshot_path_identity "$old"
-_MOLE_AUTODESK_FUSION_GUARD_ROOT="$prod"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_DIR="$current"
-_MOLE_AUTODESK_FUSION_GUARD_CURRENT_VERSION="2.0.200"
-_MOLE_AUTODESK_FUSION_GUARD_DEADLINE=$((SECONDS + 10))
-_MOLE_AUTODESK_FUSION_GUARD_PARENT="$_MOLE_PATH_SNAPSHOT_PARENT"
-_MOLE_AUTODESK_FUSION_GUARD_PARENT_ID="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
-_MOLE_AUTODESK_FUSION_GUARD_TARGET_ID="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
+setup_fusion_guard "$prod" "$current" "$old"
 set +e
 _autodesk_fusion_delete_guard_allows "$old"
 guard_rc=$?
@@ -3435,7 +3722,7 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
 pgrep() { return 1; }
-safe_clean() { printf 'CLEAN:%s\n' "$1"; }
+safe_clean() { local label="${!#}" target; echo "CALL:$label"; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
 clean_code_editors
 EOF
     [ "$status" -eq 0 ] || return 1
@@ -3661,52 +3948,60 @@ SCRIPT
 }
 
 @test "simulator device metadata timeouts retain the device and signals stop later devices" {
-    for field in snapshot metadata; do
-        for phase in discovery sink; do
-            for probe_rc in 1 124 130 143; do
-                run env HOME="$HOME/metadata-$field-$phase-$probe_rc" PROJECT_ROOT="$PROJECT_ROOT" \
-                    PATH="/usr/bin:/bin" MOLE_TEST_NO_AUTH=1 FIELD="$field" PHASE="$phase" PROBE_RC="$probe_rc" \
-                    /bin/bash --noprofile --norc <<'EOF'
+    # Source bin/clean.sh once and run each (field, phase, probe_rc) tuple in
+    # its own subshell and HOME so every case stays isolated without paying 16
+    # full module-sourcing startups.
+    run env BASE_HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        PATH="/usr/bin:/bin" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
-mkdir -p "$HOME"
 source "$PROJECT_ROOT/bin/clean.sh"
 pgrep() { return 1; }
 _coresimulator_activity_state() { return 1; }
-at_sink=false
-_simulator_app_cache_delete_guard_allows() { at_sink=true; return 0; }
 eval "$(declare -f run_with_timeout | sed '1s/run_with_timeout/original_run_with_timeout/')"
-run_with_timeout() {
-    if { [[ "$FIELD" == metadata && "$*" == *"/usr/bin/awk"* ]] || [[ "$FIELD" == snapshot && "$*" == *"-convert xml1 "* ]]; } &&
-        [[ "${plist:-}" == */A/device.plist ]] &&
-        { [[ "$PHASE" == discovery ]] || [[ "$at_sink" == true ]]; }; then
-        return "$PROBE_RC"
-    fi
-    original_run_with_timeout "$@"
-}
-devices="$HOME/Library/Developer/CoreSimulator/Devices"
-for device in A B; do
-    mkdir -p "$devices/$device/data/Library/Caches/tiles"
-    printf fixture > "$devices/$device/data/Library/Caches/tiles/tile"
-    /usr/bin/plutil -create xml1 "$devices/$device/device.plist"
-    /usr/bin/plutil -insert state -integer 1 "$devices/$device/device.plist"
-done
-DRY_RUN=false
-rc=0
-clean_xcode_tools || rc=$?
-printf 'field=%s phase=%s probe=%s returned=%s\n' "$FIELD" "$PHASE" "$PROBE_RC" "$rc"
-[[ -f "$devices/A/data/Library/Caches/tiles/tile" ]] || { echo A_REMOVED; exit 1; }
-if [[ "$PROBE_RC" -gt 127 ]]; then
-    [[ "$rc" -eq "$PROBE_RC" ]] || exit 2
-    [[ -f "$devices/B/data/Library/Caches/tiles/tile" ]] || { echo LATER_REMOVED; exit 3; }
-else
-    [[ "$rc" -eq 0 ]] || exit 4
-    [[ ! -e "$devices/B/data/Library/Caches" ]] || { echo LATER_NOT_REACHED; exit 5; }
-fi
-EOF
-                [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-            done
+for field in snapshot metadata; do
+    for phase in discovery sink; do
+        for probe_rc in 1 124 130 143; do
+            (
+                export HOME="$BASE_HOME/metadata-$field-$phase-$probe_rc"
+                mkdir -p "$HOME"
+                FIELD="$field"
+                PHASE="$phase"
+                PROBE_RC="$probe_rc"
+                at_sink=false
+                _simulator_app_cache_delete_guard_allows() { at_sink=true; return 0; }
+                run_with_timeout() {
+                    if { [[ "$FIELD" == metadata && "$*" == *"/usr/bin/awk"* ]] || [[ "$FIELD" == snapshot && "$*" == *"-convert xml1 "* ]]; } &&
+                        [[ "${plist:-}" == */A/device.plist ]] &&
+                        { [[ "$PHASE" == discovery ]] || [[ "$at_sink" == true ]]; }; then
+                        return "$PROBE_RC"
+                    fi
+                    original_run_with_timeout "$@"
+                }
+                devices="$HOME/Library/Developer/CoreSimulator/Devices"
+                for device in A B; do
+                    mkdir -p "$devices/$device/data/Library/Caches/tiles"
+                    printf fixture > "$devices/$device/data/Library/Caches/tiles/tile"
+                    /usr/bin/plutil -create xml1 "$devices/$device/device.plist"
+                    /usr/bin/plutil -insert state -integer 1 "$devices/$device/device.plist"
+                done
+                DRY_RUN=false
+                rc=0
+                clean_xcode_tools || rc=$?
+                printf 'field=%s phase=%s probe=%s returned=%s\n' "$FIELD" "$PHASE" "$PROBE_RC" "$rc"
+                [[ -f "$devices/A/data/Library/Caches/tiles/tile" ]] || { echo A_REMOVED; exit 1; }
+                if [[ "$PROBE_RC" -gt 127 ]]; then
+                    [[ "$rc" -eq "$PROBE_RC" ]] || exit 2
+                    [[ -f "$devices/B/data/Library/Caches/tiles/tile" ]] || { echo LATER_REMOVED; exit 3; }
+                else
+                    [[ "$rc" -eq 0 ]] || exit 4
+                    [[ ! -e "$devices/B/data/Library/Caches" ]] || { echo LATER_NOT_REACHED; exit 5; }
+                fi
+            ) || exit $?
         done
     done
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "simulator metadata uses root XML types rather than missing-key diagnostics" {
@@ -3768,4 +4063,369 @@ EOF
     [ "$(printf '%s\n' "$output" | grep -c '^SCG|WeChat web cache|')" -eq 1 ] || { echo "$output"; return 1; }
     [[ "$output" == *"SCG|WeChat web cache|3"* ]] || { echo "$output"; return 1; }
     [ "$(printf '%s\n' "$output" | grep -c '^SCG|WeChat service worker cache|')" -eq 1 ] || { echo "$output"; return 1; }
+}
+
+@test "clean_update_package_leftovers offers only stale update packages outside Library/Caches" {
+    local support="$HOME/Library/Application Support"
+    local lark="$support/LarkShell/update/update_downloading"
+    local ego="$support/Citro Labs/EgoUpdater/crx_cache"
+    mkdir -p "$lark/sub.zip" "$ego"
+    touch -t 202601010000 "$lark/Feishu-7.1.dmg" "$lark/notes.txt" "$ego/payload"
+    touch "$lark/Feishu-7.2.zip" "$ego/fresh"
+    ln -s "$lark/Feishu-7.1.dmg" "$lark/link.pkg"
+    # A linked vendor folder must not move the sweep somewhere else.
+    local elsewhere="$HOME/elsewhere-downloads"
+    mkdir -p "$elsewhere/TabbitUpdater/crx_cache"
+    touch -t 202601010000 "$elsewhere/TabbitUpdater/crx_cache/keep.zip"
+    ln -s "$elsewhere" "$support/Tabbit"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+safe_clean() { local label="${!#}" target; for target in "${@:1:$#-1}"; do echo "CLEAN:$target|$label"; done; }
+clean_update_package_leftovers
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:$lark/Feishu-7.1.dmg|Update package leftovers"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:$ego/payload|Update package leftovers"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Feishu-7.2.zip"* && "$output" != *"notes.txt"* && "$output" != *"fresh"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"link.pkg"* && "$output" != *"sub.zip"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"keep.zip"* && "$output" != *"elsewhere"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_update_package_leftovers stays silent without stale packages" {
+    local empty_home="$HOME/empty-update-home"
+    mkdir -p "$empty_home/Library/Application Support/Tabbit/TabbitUpdater/crx_cache"
+    touch "$empty_home/Library/Application Support/Tabbit/TabbitUpdater/crx_cache/fresh"
+    run env HOME="$empty_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+safe_clean() { echo "CALLED:$*"; }
+clean_update_package_leftovers
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"CALLED:"* ]] || { echo "$output"; return 1; }
+}
+
+@test "obsidian_running sees Obsidian and its helpers but not look-alike names" {
+    run env PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+pgrep() {
+    local selector="$1" pattern="$2" line
+    for line in "${PROC_LINES[@]}"; do
+        if [[ "$selector" == "-x" ]]; then
+            [[ "${line##*/}" == "$pattern" ]] && return 0
+        elif printf '%s\n' "$line" | grep -Eq -- "$pattern"; then
+            return 0
+        fi
+    done
+    return 1
+}
+probe() {
+    PROC_LINES=("$@")
+    local rc=0
+    obsidian_running || rc=$?
+    echo "$rc"
+}
+echo "main=$(probe '/Applications/Obsidian.app/Contents/MacOS/Obsidian')"
+echo "helper=$(probe '/Users/test/Applications/Obsidian.app/Contents/Frameworks/Obsidian Helper (Renderer).app/Contents/MacOS/Obsidian Helper (Renderer) --type=renderer')"
+echo "other=$(probe '/Applications/Other.app/Contents/MacOS/ObsidianSync' '/usr/bin/vim notes-about-Obsidian.md')"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"main=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"helper=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"other=1"* ]]
+}
+
+@test "clean_obsidian_electron_caches targets only Cache and Code Cache and preserves vault data" {
+    local base="$HOME/iso-obsidian-electron"
+    run env HOME="$base" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+support="$HOME/Library/Application Support/obsidian"
+mkdir -p "$support/Cache/Cache_Data" "$support/Code Cache/js"
+touch "$support/Cache/Cache_Data/f_0001" "$support/Code Cache/js/bytecode"
+# Vault and app state that must survive.
+mkdir -p "$support/IndexedDB/app_obsidian.indexeddb.leveldb" \
+    "$support/Partitions/persist" "$support/Local Storage" "$support/Session Storage" \
+    "$support/GPUCache"
+touch "$support/obsidian.json" "$support/Cookies" \
+    "$support/IndexedDB/app_obsidian.indexeddb.leveldb/0001.ldb" \
+    "$support/Partitions/persist/data"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+obsidian_running() { return 1; }
+safe_clean_guarded() {
+    local guard="$1"
+    shift
+    "$guard" "$1" || return 75
+    local arg
+    for arg in "$@"; do
+        printf 'CLEAN:%s\n' "$arg"
+    done
+    printf 'FINAL:%s\n' "${_MOLE_SAFE_REMOVE_FINAL_GUARD:-none}"
+}
+clean_obsidian_electron_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local support="$base/Library/Application Support/obsidian"
+    [[ "$output" == *"FINAL:_dev_final_process_delete_guard_allows"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:$support/Cache/Cache_Data"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:$support/Code Cache/js"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEAN:Obsidian web cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"IndexedDB"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Partitions"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"obsidian.json"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Local Storage"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Session Storage"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Cookies"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"GPUCache"* ]]
+}
+
+@test "clean_obsidian_electron_caches guards running, unknown, mid-run launch, and symlinked targets" {
+    local base="$HOME/iso-obsidian-electron-guards"
+    local state
+    for state in idle running unknown sink-flip root-symlink leaf-symlink; do
+        run env HOME="$base-$state" PROJECT_ROOT="$PROJECT_ROOT" STATE="$state" \
+            PATH="/usr/bin:/bin" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+support="$HOME/Library/Application Support/obsidian"
+if [[ "$STATE" == "root-symlink" ]]; then
+    mkdir -p "$HOME/Library/Application Support" "$HOME/outside/Cache/Cache_Data"
+    printf 'keep' > "$HOME/outside/Cache/Cache_Data/f_0001"
+    ln -s "$HOME/outside" "$support"
+elif [[ "$STATE" == "leaf-symlink" ]]; then
+    mkdir -p "$support" "$HOME/outside/Cache_Data"
+    printf 'keep' > "$HOME/outside/Cache_Data/f_0001"
+    ln -s "$HOME/outside" "$support/Cache"
+else
+    mkdir -p "$support/Cache/Cache_Data" "$support/Code Cache/js" "$support/IndexedDB"
+    printf 'cache' > "$support/Cache/Cache_Data/f_0001"
+    printf 'code' > "$support/Code Cache/js/bytecode"
+    printf 'vault' > "$support/IndexedDB/index.ldb"
+    printf '{}' > "$support/obsidian.json"
+fi
+
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+MOLE_DRY_RUN=0
+note_activity() { :; }
+obsidian_calls=0
+obsidian_running() {
+    obsidian_calls=$((obsidian_calls + 1))
+    case "$STATE" in
+        running) return 0 ;;
+        unknown) return 2 ;;
+        sink-flip)
+            # First probe in _dev_process_delete_guard_allows sees idle, then
+            # final sink guard inside safe_remove sees Obsidian launched.
+            if [[ $obsidian_calls -ge 2 ]]; then
+                return 0
+            fi
+            return 1
+            ;;
+        *) return 1 ;;
+    esac
+}
+clean_obsidian_electron_caches
+printf 'DEFERRED:%s\n' "${DEFERRED_CLEANUP_FAMILIES[*]:-none}"
+EOF
+
+        [ "$status" -eq 0 ] || { echo "$state: $output"; return 1; }
+        local support="$base-$state/Library/Application Support/obsidian"
+        case "$state" in
+            idle)
+                [[ "$output" == *"Obsidian web cache"* ]] || { echo "$state: $output"; return 1; }
+                [[ ! -e "$support/Cache/Cache_Data" ]] || { echo "$state: Cache_Data survived"; return 1; }
+                [[ ! -e "$support/Code Cache/js" ]] || { echo "$state: Code Cache survived"; return 1; }
+                [[ -f "$support/IndexedDB/index.ldb" && -f "$support/obsidian.json" ]] || { echo "$state: vault data removed"; return 1; }
+                ;;
+            running)
+                [[ "$output" == *"DEFERRED:Obsidian"* ]] || { echo "$state: $output"; return 1; }
+                [[ -f "$support/Cache/Cache_Data/f_0001" && -f "$support/Code Cache/js/bytecode" ]] || { echo "$state: cache removed while running"; return 1; }
+                ;;
+            unknown)
+                [[ "$output" == *"Obsidian web cache · stopped (process state unknown)"* ]] || { echo "$state: $output"; return 1; }
+                [[ "$output" == *"DEFERRED:none"* ]] || { echo "$state: $output"; return 1; }
+                [[ -f "$support/Cache/Cache_Data/f_0001" && -f "$support/Code Cache/js/bytecode" ]] || { echo "$state: cache removed on unknown state"; return 1; }
+                ;;
+            sink-flip)
+                [[ -f "$support/Cache/Cache_Data/f_0001" ]] || { echo "$state: first cache removed after launch"; return 1; }
+                [[ -f "$support/Code Cache/js/bytecode" ]] || { echo "$state: second cache removed after launch"; return 1; }
+                ;;
+            root-symlink | leaf-symlink)
+                [[ -f "$base-$state/outside/Cache/Cache_Data/f_0001" || -f "$base-$state/outside/Cache_Data/f_0001" ]] || { echo "$state: symlink target touched"; return 1; }
+                [[ "$output" == *"DEFERRED:none"* ]] || { echo "$state: $output"; return 1; }
+                ;;
+        esac
+    done
+}
+
+@test "clean_obsidian_service_worker_caches targets CacheStorage and preserves ScriptCache and Database" {
+    local base="$HOME/iso-obsidian-sw"
+    run env HOME="$base" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+sw="$HOME/Library/Application Support/obsidian/Service Worker"
+mkdir -p "$sw/CacheStorage/origin-1/cache-1" "$sw/ScriptCache" "$sw/Database" \
+    "$HOME/Library/Application Support/obsidian/IndexedDB"
+touch "$sw/CacheStorage/origin-1/cache-1/payload" "$sw/ScriptCache/script" \
+    "$sw/Database/db" "$HOME/Library/Application Support/obsidian/IndexedDB/vault.ldb"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/caches.sh"
+source "$PROJECT_ROOT/lib/clean/app_caches.sh"
+obsidian_running() { return 1; }
+clean_service_worker_cache() {
+    echo "SW|$1|$2|$3|${_MOLE_SAFE_REMOVE_FINAL_GUARD:-none}"
+}
+clean_obsidian_service_worker_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local expected="$base/Library/Application Support/obsidian/Service Worker/CacheStorage"
+    [[ "$output" == *"SW|Obsidian|$expected|_obsidian_service_worker_delete_guard_allows|_obsidian_service_worker_delete_guard_allows"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ScriptCache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Database"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"IndexedDB"* ]]
+}
+
+@test "clean_obsidian_service_worker_caches handles running, unknown, empty, and symlinked states" {
+    local base="$HOME/iso-obsidian-sw-guards"
+    local state
+    for state in idle running unknown mid-run index-only root-symlink child-symlink; do
+        run env HOME="$base-$state" PROJECT_ROOT="$PROJECT_ROOT" STATE="$state" \
+            PATH="/usr/bin:/bin" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+support="$HOME/Library/Application Support/obsidian"
+sw="$support/Service Worker"
+if [[ "$STATE" == "root-symlink" ]]; then
+    mkdir -p "$HOME/Library/Application Support" "$HOME/outside/Service Worker/CacheStorage/origin-1/cache-1"
+    printf 'keep' > "$HOME/outside/Service Worker/CacheStorage/origin-1/cache-1/payload"
+    ln -s "$HOME/outside" "$support"
+elif [[ "$STATE" == "child-symlink" ]]; then
+    mkdir -p "$sw" "$HOME/outside/origin-1/cache-1"
+    printf 'keep' > "$HOME/outside/origin-1/cache-1/payload"
+    ln -s "$HOME/outside" "$sw/CacheStorage"
+elif [[ "$STATE" == "index-only" ]]; then
+    mkdir -p "$sw/CacheStorage/origin-1"
+    printf 'https://example.com/' > "$sw/CacheStorage/origin-1/index.txt"
+else
+    mkdir -p "$sw/CacheStorage/origin-1/cache-1" "$sw/ScriptCache" "$sw/Database" "$support/IndexedDB"
+    dd if=/dev/zero of="$sw/CacheStorage/origin-1/cache-1/payload" bs=1024 count=2 2> /dev/null
+    printf 'script' > "$sw/ScriptCache/js"
+    printf 'db' > "$sw/Database/db"
+    printf 'vault' > "$support/IndexedDB/index.ldb"
+fi
+
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+MOLE_DRY_RUN=0
+note_activity() { :; }
+sw_calls=0
+obsidian_running() {
+    sw_calls=$((sw_calls + 1))
+    case "$STATE" in
+        running | index-only) return 0 ;;
+        unknown) return 2 ;;
+        mid-run)
+            if [[ $sw_calls -ge 2 ]]; then
+                return 0
+            fi
+            return 1
+            ;;
+        *) return 1 ;;
+    esac
+}
+clean_obsidian_service_worker_caches
+printf 'DEFERRED:%s\n' "${DEFERRED_CLEANUP_FAMILIES[*]:-none}"
+EOF
+
+        [ "$status" -eq 0 ] || { echo "$state: $output"; return 1; }
+        local support="$base-$state/Library/Application Support/obsidian"
+        local sw="$support/Service Worker"
+        case "$state" in
+            idle)
+                [[ "$output" == *"Obsidian Service Worker"* ]] || { echo "$state: $output"; return 1; }
+                [[ ! -e "$sw/CacheStorage/origin-1/cache-1" ]] || { echo "$state: CacheStorage dir survived"; return 1; }
+                [[ -f "$sw/ScriptCache/js" && -f "$sw/Database/db" && -f "$support/IndexedDB/index.ldb" ]] || { echo "$state: protected data removed"; return 1; }
+                ;;
+            running | mid-run)
+                [[ "$output" == *"DEFERRED:Obsidian"* ]] || { echo "$state: $output"; return 1; }
+                [[ -f "$sw/CacheStorage/origin-1/cache-1/payload" ]] || { echo "$state: CacheStorage removed while active"; return 1; }
+                ;;
+            unknown)
+                [[ "$output" == *"Obsidian Service Worker · stopped (process state unknown)"* ]] || { echo "$state: $output"; return 1; }
+                [[ "$output" == *"DEFERRED:none"* ]] || { echo "$state: $output"; return 1; }
+                [[ -f "$sw/CacheStorage/origin-1/cache-1/payload" ]] || { echo "$state: CacheStorage removed on unknown state"; return 1; }
+                ;;
+            index-only)
+                [[ "$output" == *"DEFERRED:none"* ]] || { echo "$state: index-only CacheStorage deferred running app: $output"; return 1; }
+                [[ -f "$sw/CacheStorage/origin-1/index.txt" ]] || { echo "$state: index.txt removed"; return 1; }
+                ;;
+            root-symlink | child-symlink)
+                [[ -f "$base-$state/outside/Service Worker/CacheStorage/origin-1/cache-1/payload" || -f "$base-$state/outside/origin-1/cache-1/payload" ]] || { echo "$state: symlink target touched"; return 1; }
+                [[ "$output" == *"DEFERRED:none"* ]] || { echo "$state: $output"; return 1; }
+                ;;
+        esac
+    done
+}
+
+@test "clean_note_apps cleans Obsidian Electron and Service Worker caches in dry-run and real mode and stops on signal" {
+    local base="$HOME/iso-obsidian-note-apps"
+    run env HOME="$base" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+support="$HOME/Library/Application Support/obsidian"
+mkdir -p "$HOME/Library/Caches/md.obsidian" \
+    "$support/Cache/Cache_Data" \
+    "$support/Code Cache/js" \
+    "$support/Service Worker/CacheStorage/origin-1/cache-1" \
+    "$support/IndexedDB" \
+    "$support/Partitions/default"
+dd if=/dev/zero of="$HOME/Library/Caches/md.obsidian/app.cache" bs=1024 count=2 2> /dev/null
+dd if=/dev/zero of="$support/Cache/Cache_Data/f_0001" bs=1024 count=2 2> /dev/null
+dd if=/dev/zero of="$support/Code Cache/js/bytecode" bs=1024 count=2 2> /dev/null
+dd if=/dev/zero of="$support/Service Worker/CacheStorage/origin-1/cache-1/payload" bs=1024 count=2 2> /dev/null
+printf 'vault' > "$support/IndexedDB/index.ldb"
+printf 'part' > "$support/Partitions/default/state"
+printf '{}' > "$support/obsidian.json"
+
+source "$PROJECT_ROOT/bin/clean.sh"
+obsidian_running() { return 1; }
+DRY_RUN=true
+MOLE_DRY_RUN=1
+note_activity() { :; }
+echo "=== DRY RUN ==="
+clean_note_apps
+[[ -f "$support/Cache/Cache_Data/f_0001" && -f "$support/Code Cache/js/bytecode" && -f "$support/Service Worker/CacheStorage/origin-1/cache-1/payload" ]] || exit 1
+
+DRY_RUN=false
+MOLE_DRY_RUN=0
+echo "=== REAL RUN ==="
+clean_note_apps
+
+# Signal from clean_obsidian_service_worker_caches must stop clean_note_apps before later note apps.
+clean_obsidian_service_worker_caches() { return 130; }
+safe_clean() { echo "AFTER_CANCEL:$2"; }
+rc=0
+clean_note_apps || rc=$?
+echo "CANCEL_RC=$rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local support="$base/Library/Application Support/obsidian"
+    [[ "$output" == *"Obsidian cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"Obsidian web cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"Obsidian Service Worker"* ]] || { echo "$output"; return 1; }
+    [[ ! -e "$support/Cache/Cache_Data" && ! -e "$support/Code Cache/js" && ! -e "$support/Service Worker/CacheStorage/origin-1/cache-1" ]] || { echo "$output"; return 1; }
+    [[ -f "$support/IndexedDB/index.ldb" && -f "$support/Partitions/default/state" && -f "$support/obsidian.json" ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CANCEL_RC=130"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"AFTER_CANCEL:Logseq cache"* ]]
 }

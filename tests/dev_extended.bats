@@ -845,7 +845,8 @@ note_activity() { :; }
 is_path_whitelisted() { return 1; }
 should_protect_path() { return 1; }
 has_sudo_session() { return 1; }
-ensure_sudo_session() { touch "$HOME/xcode-started"; return 0; }
+mole_report_program_status() { echo "STATUS:$*"; }
+ensure_sudo_session() { echo AUTH; touch "$HOME/xcode-started"; return 0; }
 _sim_runtime_size_kb() { echo 1; }
 _xcode_xctest_devices_process_running() {
     [[ -e "$HOME/xcode-started" ]] && return 0
@@ -862,6 +863,7 @@ EOF
         echo "$output"
         return 1
     }
+    [[ "$output" == *$'STATUS:blocked auth\nAUTH\nSTATUS:working'* ]] || return 1
     [[ "$output" != *"Xcode documentation cache · stopped"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_REMOVE"* ]]
 }
@@ -1081,16 +1083,24 @@ source "$PROJECT_ROOT/lib/clean/dev.sh"
 note_activity() { :; }
 pgrep() { return 1; }
 _coresimulator_booted_device_state() { return 1; }
-has_sudo_session() { return 0; }
+has_sudo_session() { [[ "$cached" == yes ]]; }
+mole_report_program_status() { echo "STATUS:$*"; }
+ensure_sudo_session() { echo AUTH; return 1; }
 is_path_whitelisted() { return 1; }
 should_protect_path() { return 1; }
 get_path_size_kb() { echo 3; }
 safe_sudo_remove() { echo "REMOVE:$1"; }
+cached=no
+clean_xcode_system_coresimulator_caches
+echo CACHED
+cached=yes
 clean_xcode_system_coresimulator_caches
 printf 'COUNTERS:%s:%s:%s\n' "$files_cleaned" "$total_size_cleaned" "$total_items"
 EOF
 
     [ "$status" -eq 0 ]
+    [[ "${output%%CACHED*}" == $'STATUS:blocked auth\nAUTH\nSTATUS:working\n'*"skipped (sudo denied)"* ]] || return 1
+    [[ "${output#*CACHED}" != *STATUS:* ]] || return 1
     [[ "$output" == *"REMOVE:$cache_root/dyld"* ]] || return 1
     [[ "$output" == *"REMOVE:$cache_root/metadata"* ]] || return 1
     [[ "$output"$'\n' != *"REMOVE:$cache_root"$'\n'* ]] || return 1
@@ -1508,7 +1518,7 @@ EOF
 
 @test "clean_xcode_xctest_devices skips while XCTest process is active" {
     local xctest_root="$HOME/Library/Developer/XCTestDevices"
-    mkdir -p "$xctest_root"
+    mkdir -p "$xctest_root/11111111-2222-3333-4444-555555555555"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1529,7 +1539,7 @@ EOF
 
 @test "clean_xcode_xctest_devices fails closed for booted or unknown simulator state (#1319)" {
     local xctest_root="$HOME/Library/Developer/XCTestDevices"
-    mkdir -p "$xctest_root"
+    mkdir -p "$xctest_root/11111111-2222-3333-4444-555555555555"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1549,6 +1559,32 @@ EOF
     [[ "$output" != *"Xcode XCTestDevices · skipped (Xcode or XCTest running)"* ]] || return 1
     [[ "$output" == *"Xcode XCTestDevices · skipped (process state unknown)"* ]] || return 1
     [[ "$output" != *"UNEXPECTED_SAFE_CLEAN"* ]] || return 1
+}
+
+@test "clean_xcode_xctest_devices stays quiet for an empty root without probing" {
+    local xctest_root="$HOME/EmptyXCTestDevices"
+    mkdir -p "$xctest_root"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_XCODE_XCTEST_DEVICES_DIR="$xctest_root" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+_xctest_devices_activity_state() { echo "UNEXPECTED_PROBE"; return 2; }
+mole_defer_cleanup_family() { echo "UNEXPECTED_DEFER:$1"; }
+safe_clean() { echo "UNEXPECTED_SAFE_CLEAN"; }
+clean_xcode_xctest_devices
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" != *"UNEXPECTED_PROBE"* ]] || return 1
+    [[ "$output" != *"skipped (process state unknown)"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_DEFER"* ]] || return 1
+    [[ "$output" != *"UNEXPECTED_SAFE_CLEAN"* ]]
 }
 
 @test "clean_xcode_xctest_devices rechecks after safe_clean sizing" {
@@ -1752,6 +1788,52 @@ EOF
     [[ "$output" != *"/241.2"* ]]
 }
 
+@test "jetbrains_legacy_plugin_dirs lists pre-2020 plugin folders no installed IDE names" {
+    run env HOME="$BATS_TEST_TMPDIR/home" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" \
+        MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+mkdir -p "$HOME"
+source "$PROJECT_ROOT/bin/clean.sh"
+_JETBRAINS_SYSTEM_APP_ROOT="$HOME/SystemApplications"
+support="$HOME/Library/Application Support"
+for d in GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 GoLand2019.2 PhpStorm2019.3 GoLand2020.1 Unity2019.4 MyTool2018.1 JetBrains/GoLand2025.2 elsewhere/WebStorm2017.2; do
+    mkdir -p "$support/$d/plugin/lib"
+done
+ln -s "$support/elsewhere/WebStorm2017.2" "$support/WebStorm2017.2"
+# An old GoLand naming its folder in Info.plist, and a PhpStorm naming it in
+# product-info.json in other case, which APFS treats as the same folder.
+old="$HOME/Applications/GoLand 2019.2.app/Contents"
+mkdir -p "$old/bin"
+: > "$old/bin/idea.properties"
+old_plist='<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>JVMOptions</key><dict><key>Properties</key><dict><key>idea.paths.selector</key><string>GoLand2019.2</string></dict></dict></dict></plist>'
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+mkdir -p "$HOME/SystemApplications/PhpStorm.app/Contents/Resources"
+printf '{"dataDirectoryName":"phpstorm2019.3"}\n' > "$HOME/SystemApplications/PhpStorm.app/Contents/Resources/product-info.json"
+
+echo "LISTED $(jetbrains_legacy_plugin_dirs "$support" | tr '\n' ' ')"
+
+printf 'not a plist' > "$old/Info.plist"
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "UNKNOWN rc=$rc out=[$out]"
+
+printf '%s\n' "$old_plist" > "$old/Info.plist"
+run_with_timeout() {
+    shift
+    [[ "$1" != /usr/libexec/PlistBuddy ]] || return 130
+    "$@"
+}
+rc=0
+out=$(jetbrains_legacy_plugin_dirs "$support") || rc=$?
+echo "SIGNAL rc=$rc out=[$out]"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"LISTED GoLand2017.3 GoLand2019.1 IdeaIC2017.2 PyCharmCE2019.3 Rider2018.1 "$'\n'* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNKNOWN rc=1 out=[]"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SIGNAL rc=130 out=[]"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_ai_agents keeps newest version and removes older ones by mtime" {
     local claude_root="$HOME/.local/share/claude/versions"
     local cursor_root="$HOME/.local/share/cursor-agent/versions"
@@ -1911,6 +1993,34 @@ EOF
     [[ "$output" != *"/2026.04.20-newest|"* ]]
 }
 
+@test "clean_dev_ai_agents prunes old versions in Cursor Desktop embedded agent" {
+    local embedded_root="$HOME/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions"
+    local bin_dir="$HOME/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/bin"
+    mkdir -p "$embedded_root" "$bin_dir"
+
+    mkdir -p "$embedded_root/2026.08.01-old" "$embedded_root/2026.09.01-prev" "$embedded_root/2026.10.01-active"
+    touch -t 202608010000 "$embedded_root/2026.08.01-old"
+    touch -t 202609010000 "$embedded_root/2026.09.01-prev"
+    touch -t 202610010000 "$embedded_root/2026.10.01-active"
+    : > "$embedded_root/2026.10.01-active/cursor-agent"
+    ln -s "$embedded_root/2026.10.01-active/cursor-agent" "$bin_dir/cursor-agent"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+_mole_container_cache_has_open_handle() { return 1; }
+note_activity() { :; }
+safe_clean() { echo "$1|$2"; }
+clean_dev_ai_agents
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"/2026.08.01-old|Cursor Agent old version"* ]] || return 1
+    [[ "$output" != *"/2026.09.01-prev|"* ]] || return 1
+    [[ "$output" != *"/2026.10.01-active|"* ]]
+}
+
 @test "clean_dev_ai_agents skips cleanup entirely when the active symlink is broken" {
     local claude_root="$HOME/.local/share/claude/versions"
     local bin_dir="$HOME/.local/bin"
@@ -2007,6 +2117,10 @@ clean_dev_mobile() { :; }
 clean_dev_jvm() { :; }
 clean_dev_jetbrains_toolbox() { :; }
 clean_dev_ai_agents() { :; }
+# Both read the host process list and may report or signal real processes;
+# tests/clean_automation_browsers.bats and tests/clean_orphan_dev_servers.bats own them.
+clean_dev_automation_browsers() { :; }
+clean_dev_orphan_servers() { :; }
 clean_dev_other_langs() { :; }
 clean_dev_cicd() { :; }
 clean_dev_database() { :; }
@@ -2070,6 +2184,25 @@ EOF
     [[ "$output" != *"$HOME/Library/Application Support/Claude/pending-uploads"* ]] || return 1
     [[ "$output" == *"$HOME/.cache/opencode"* ]] || return 1
     [[ "$output" != *"$HOME/.claude/shell-snapshots"* ]]
+}
+
+@test "clean_dev_misc cleans stale Cursor agent worker logs older than retention" {
+    local worker_dir="$HOME/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker"
+    mkdir -p "$worker_dir"
+    touch -t 202601010000 "$worker_dir/cursor-agent-worker-old.log"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_LOG_AGE_DAYS=7 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+safe_clean() { :; }
+safe_find_delete() { echo "FIND:$1|$2|$3"; }
+clean_service_worker_cache() { :; }
+clean_dev_misc
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"FIND:$worker_dir|cursor-agent-worker-*.log|7"* ]]
 }
 
 @test "developer cleanup stops after a Cursor log scan signal but not a timeout" {
@@ -2589,6 +2722,81 @@ EOF
     done
 }
 
+@test "simctl resolution waits out a cold xcodebuild start" {
+    # `xcrun --find` runs `xcodebuild -find` when its lookup cache misses, and
+    # the first-launch check is xcodebuild itself. A cold start took 12.1s on an
+    # Intel Mac, so the old 2s and 5s bounds left every simulator step unknown.
+    local tmp_bin developer_dir call_log
+    tmp_bin="$HOME/cold-xcode-bin"
+    developer_dir="$HOME/Applications/Xcode.app/Contents/Developer"
+    call_log="$HOME/cold-xcode-simctl.log"
+    mkdir -p "$tmp_bin" "$developer_dir/usr/bin"
+    rm -f "$call_log"
+
+    cat > "$developer_dir/usr/bin/xcodebuild" << 'XEOF'
+#!/bin/bash
+[[ "$*" == "-checkFirstLaunchStatus" ]] || exit 2
+exit 0
+XEOF
+    cat > "$tmp_bin/xcrun" << 'XEOF'
+#!/bin/bash
+[[ "$*" == "--find simctl" ]] && exit 0
+printf '%s\n' "$*" >> "$SIMCTL_CALL_LOG"
+[[ "$*" == "simctl list devices booted -j" ]] && printf '{"devices":{}}\n'
+exit 0
+XEOF
+    cat > "$tmp_bin/xcode-select" << XEOF
+#!/bin/bash
+printf '%s\n' "$developer_dir"
+XEOF
+    chmod +x "$developer_dir/usr/bin/xcodebuild" "$tmp_bin/xcrun" "$tmp_bin/xcode-select"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="$tmp_bin:$PATH" \
+        DRY_RUN=true SIMCTL_CALL_LOG="$call_log" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+unset DEVELOPER_DIR
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+check_android_ndk() { :; }
+clean_xcode_documentation_cache() { :; }
+clean_xcode_system_coresimulator_caches() { :; }
+clean_xcode_xctest_devices() { :; }
+clean_xcode_device_support() { :; }
+safe_clean() { :; }
+note_activity() { :; }
+debug_log() { :; }
+# Each call that can start xcodebuild needs the 12.1s of a cold start, so a
+# shorter bound times out.
+run_with_timeout() {
+    local duration="$1"
+    shift
+    case "$*" in
+        *" xcrun --find simctl" | *"/xcodebuild -checkFirstLaunchStatus")
+            if ((${duration%%.*} * 10 < 121)); then
+                return 124
+            fi
+            ;;
+    esac
+    "$@"
+}
+
+state=0
+_coresimulator_booted_device_state || state=$?
+echo "booted_state=$state resolution=$_MOLE_SIMCTL_RESOLUTION_STATUS"
+_MOLE_SIMCTL_RESOLUTION_STATUS=""
+mobile_rc=0
+clean_dev_mobile || mobile_rc=$?
+echo "mobile_rc=$mobile_rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"booted_state=1 resolution=ready"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"mobile_rc=0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"simctl could not be resolved"* ]] || { echo "$output"; return 1; }
+    grep -q '^simctl list devices booted -j$' "$call_log" || { echo "$output"; return 1; }
+    grep -q '^simctl list devices unavailable$' "$call_log" || { echo "$output"; return 1; }
+}
+
 @test "clean_dev_mobile uses the sole Xcode Beta candidate when CLT is selected (#1261)" {
     local tmp_bin candidate developer_dir
     tmp_bin="$HOME/simctl-single-bin"
@@ -2985,7 +3193,7 @@ EOF
 }
 
 @test "clean_dev_mobile deletes unavailable devices through a size timeout and stops on a signal" {
-    # Sizing only feeds the freed total (bugs reference, section 15): a timeout
+    # Sizing only feeds the freed total (weekly-audit shell-and-test-pitfalls.md, section 15): a timeout
     # still reaches simctl delete with a partial total, a signal stops first.
     local udid="ABCDEF01-2345-6789-ABCD-EF0123456789"
     local size_status case_home
@@ -3043,6 +3251,181 @@ EOF
             fi
         fi
     done
+}
+
+@test "clean_dev_mobile adds removed unavailable simulators to the run totals (#2045)" {
+    # The row printed the measured bytes while Removed: never counted them,
+    # so the run total read less than this one row (#2039).
+    local udid="ABCDEF01-2345-6789-ABCD-EF0123456789"
+    local case_home="$HOME/simctl-delete-totals"
+    mkdir -p "$case_home/Library/Developer/CoreSimulator/Devices/$udid"
+
+    run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 \
+        SIMCTL_DELETED="$case_home/simctl-deleted" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+check_android_ndk() { :; }
+clean_xcode_documentation_cache() { :; }
+clean_xcode_system_coresimulator_caches() { :; }
+clean_xcode_xctest_devices() { :; }
+clean_xcode_device_support() { :; }
+safe_clean() { :; }
+get_path_size_kb() { echo "2048"; }
+note_activity() { :; }
+debug_log() { :; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+cleanup_result_color_kb() { printf '%s' "$GREEN"; }
+xcrun() { :; }
+_resolve_simctl_developer_dir() {
+    _MOLE_SIMCTL_DEVELOPER_DIR="$HOME/Xcode.app/Contents/Developer"
+    _MOLE_SIMCTL_RESOLUTION_STATUS="ready"
+}
+_run_simctl() {
+    shift
+    case "$*" in
+        "list devices unavailable")
+            [[ -e "$SIMCTL_DELETED" ]] ||
+                printf '    iPhone 12 (ABCDEF01-2345-6789-ABCD-EF0123456789) (Shutdown) (unavailable)\n'
+            return 0
+            ;;
+        "delete unavailable")
+            : > "$SIMCTL_DELETED"
+            return 0
+            ;;
+    esac
+    return 1
+}
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_dev_mobile
+printf 'TOTALS=%s:%s:%s\n' "$files_cleaned" "$total_size_cleaned" "$total_items"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Xcode unavailable simulators · removed 1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"TOTALS=1:2048:1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_dev_mobile logs simctl delete unavailable in operations.log (#2056)" {
+    local udid="ABCDEF01-2345-6789-ABCD-EF0123456789"
+    local case_home="$HOME/simctl-delete-oplog"
+    local script="$case_home/run.sh"
+    mkdir -p "$case_home/Library/Developer/CoreSimulator/Devices/$udid"
+    cat > "$script" << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+check_android_ndk() { :; }
+clean_xcode_documentation_cache() { :; }
+clean_xcode_system_coresimulator_caches() { :; }
+clean_xcode_xctest_devices() { :; }
+clean_xcode_device_support() { :; }
+safe_clean() { :; }
+get_path_size_kb() { echo "2048"; }
+note_activity() { :; }
+debug_log() { :; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+cleanup_result_color_kb() { printf '%s' "$GREEN"; }
+log_operation() { echo "OPLOG:$2|$3|$4"; }
+xcrun() { :; }
+_resolve_simctl_developer_dir() {
+    _MOLE_SIMCTL_DEVELOPER_DIR="$HOME/Xcode.app/Contents/Developer"
+    _MOLE_SIMCTL_RESOLUTION_STATUS="ready"
+}
+_run_simctl() {
+    shift
+    case "$*" in
+        "list devices unavailable")
+            [[ -e "$SIMCTL_DELETED" ]] ||
+                printf '    iPhone 12 (ABCDEF01-2345-6789-ABCD-EF0123456789) (Shutdown) (unavailable)\n'
+            return 0
+            ;;
+        "delete unavailable")
+            [[ "$SIMCTL_DELETE_RC" -eq 0 ]] || return "$SIMCTL_DELETE_RC"
+            : > "$SIMCTL_DELETED"
+            return 0
+            ;;
+    esac
+    return 1
+}
+clean_dev_mobile
+EOF
+
+    run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 \
+        SIMCTL_DELETED="$case_home/simctl-deleted" SIMCTL_DELETE_RC=0 \
+        /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Xcode unavailable simulators · removed 1"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"OPLOG:REMOVED|simctl delete unavailable|owner command"* ]] || { echo "$output"; return 1; }
+
+    rm -f "$case_home/simctl-deleted"
+    run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false \
+        MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 \
+        SIMCTL_DELETED="$case_home/simctl-deleted" SIMCTL_DELETE_RC=1 \
+        /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Xcode unavailable simulators cleanup failed"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"|simctl delete unavailable|"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a completed simctl deletion remains logged when the recount is interrupted" {
+    local fixture_home="$BATS_TEST_TMPDIR/simctl-recount"
+    mkdir -p "$fixture_home"
+    run env HOME="$fixture_home" PROJECT_ROOT="$PROJECT_ROOT" SUDO_USER= \
+        MOLE_TEST_NO_AUTH=1 MOLE_DRY_RUN=0 MO_NO_OPLOG=0 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+[[ "$MOLE_USER_HOME" == "$HOME" && "$DRY_RUN" == false ]] || exit 90
+
+check_android_ndk() { :; }
+clean_xcode_documentation_cache() { :; }
+clean_xcode_system_coresimulator_caches() { :; }
+clean_xcode_xctest_devices() { :; }
+clean_xcode_device_support() { :; }
+check_orphaned_simulator_runtimes() { :; }
+_xcode_safe_clean_guarded() { :; }
+safe_clean() { :; }
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+xcrun() { return 91; }
+_resolve_simctl_developer_dir() {
+    _MOLE_SIMCTL_DEVELOPER_DIR="$HOME/fake-Xcode"
+    _MOLE_SIMCTL_RESOLUTION_STATUS=ready
+}
+_run_simctl() {
+    shift
+    case "$*" in
+        "list devices unavailable")
+            if [[ -e "$HOME/delete-succeeded" ]]; then
+                printf 'recount interrupted\n' >> "$HOME/simctl.trace"
+                # In command substitution, Bash's $$ still identifies the
+                # fixture shell that sourced clean.sh and installed its trap.
+                kill -TERM "$$"
+            else
+                printf '    iPhone 12 (ABCDEF01-2345-6789-ABCD-EF0123456789) (Shutdown) (unavailable)\n'
+            fi
+            ;;
+        "delete unavailable")
+            : > "$HOME/delete-succeeded"
+            printf 'delete succeeded\n' >> "$HOME/simctl.trace"
+            ;;
+        *) return 92 ;;
+    esac
+}
+clean_dev_mobile
+EOF
+    [ "$status" -eq 143 ] || { printf '%s\n' "$output"; return 1; }
+    [[ "$(cat "$fixture_home/simctl.trace")" == $'delete succeeded\nrecount interrupted' ]] || return 1
+    local op_log="$fixture_home/Library/Logs/mole/operations.log"
+    [ -f "$op_log" ] || return 1
+    [ "$(grep -Fc 'REMOVED simctl delete unavailable (owner command)' "$op_log")" -eq 1 ]
 }
 
 @test "clean_dev_mobile names a macOS privacy refusal from simctl delete unavailable" {
@@ -3263,6 +3646,8 @@ clean_dev_ai_agents() {
     _mole_record_clean_cancellation 124
     return 124
 }
+clean_dev_automation_browsers() { echo "UNEXPECTED_LATER_DELETE"; }
+clean_dev_orphan_servers() { echo "UNEXPECTED_LATER_DELETE"; }
 clean_dev_other_langs() { echo "UNEXPECTED_LATER_DELETE"; }
 set +e
 clean_developer_tools
@@ -3345,4 +3730,23 @@ for m in missing:
 sys.exit(1 if bad or missing else 0)
 PY
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "clean_xcode_xctest_devices stops when Xcode starts after the first clone" {
+    local root="$HOME/RacingXCTestDevices"
+    mkdir -p "$root"/{11111111,22222222,33333333}-2222-3333-4444-555555555555
+    run env MOLE_XCODE_XCTEST_DEVICES_DIR="$root" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=false
+pgrep() { [[ -f "$BATS_TEST_TMPDIR/xcode-started" && "$2" == *Xcode* ]]; }
+_coresimulator_booted_device_state() { return 1; }
+safe_remove() {
+    printf '%s\n' "$1" >> "$BATS_TEST_TMPDIR/xcode-started"
+}
+clean_xcode_xctest_devices
+EOF
+    [ "$status" -eq 0 ] || return 1
+    [ "$(wc -l < "$BATS_TEST_TMPDIR/xcode-started")" -eq 1 ] || return 1
+    [[ "$(cat "$BATS_TEST_TMPDIR/xcode-started")" == "$root/"*-2222-3333-4444-555555555555 ]]
 }

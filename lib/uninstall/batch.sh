@@ -10,7 +10,11 @@ _uninstall_display_text() {
 }
 
 # Ensure common.sh is loaded.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+SCRIPT_DIR="$(cd "$_mole_dir/../.." && pwd)"
+unset _mole_src _mole_dir
 [[ -z "${MOLE_COMMON_LOADED:-}" ]] && source "$SCRIPT_DIR/lib/core/common.sh"
 
 # Load Homebrew cask support (provides get_brew_cask_name, brew_uninstall_cask)
@@ -254,41 +258,72 @@ append_line() {
     fi
 }
 
+# Formats one preview row from a size the caller already measured.
 format_uninstall_preview_path() {
     local path="$1"
-    # Replacement must come from a variable: bash 5.3+ tilde-expands a literal
-    # unquoted ~ in the patsub replacement, turning this into a no-op.
-    local tilde='~'
-    local display_path="${path/#$HOME/$tilde}"
-    local size_kb="0"
-    local size_rc=0
-    if [[ $# -gt 1 ]]; then
-        size_kb="$2"
-    elif ! mole_sizing_would_ask_for_app_data "$path"; then
-        size_kb=$(get_path_size_kb "$path" 2> /dev/null) || size_rc=$?
-        mole_rc_timeout_or_signal "$size_rc" && return "$size_rc"
-        [[ $size_rc -eq 0 ]] || size_kb="0"
-    fi
+    local size_kb="${2:-0}"
+    local display_path
+    display_path=$(mole_tilde_path "$path")
 
     if [[ "$size_kb" =~ ^[0-9]+$ && "$size_kb" -gt 0 ]]; then
-        printf '%s %s, %s%s' "$display_path" "$GRAY" "$(bytes_to_human "$((size_kb * 1024))")" "$NC"
+        printf '%s %s· %s%s' "$display_path" "$GRAY" "$(bytes_to_human "$((size_kb * 1024))")" "$NC"
     else
         printf '%s' "$display_path"
     fi
 }
 
-# Each invocation measures fresh paths and publishes rows in the reviewed order.
+# Prints "<size_kb>\t<row>"; a timed-out or interrupted size probe returns
+# its status instead of a row.
+_uninstall_measure_preview_path_line() {
+    local path="$1"
+    local size_kb="0"
+    local size_rc=0
+    if ! mole_sizing_would_ask_for_app_data "$path"; then
+        size_kb=$(get_path_size_kb "$path" 2> /dev/null) || size_rc=$?
+        mole_rc_timeout_or_signal "$size_rc" && return "$size_rc"
+        [[ $size_rc -eq 0 ]] || size_kb="0"
+    fi
+    local formatted=""
+    formatted=$(format_uninstall_preview_path "$path" "$size_kb") || return $?
+    printf '%s\t%s' "$size_kb" "$formatted"
+}
+
+_uninstall_preview_cache_lookup() {
+    local path="$1" i=0
+    local count=${#_MOLE_PREVIEW_SIZE_KEYS[@]}
+    while ((i < count)); do
+        if [[ "${_MOLE_PREVIEW_SIZE_KEYS[$i]}" == "$path" ]]; then
+            printf '%s\n' "${_MOLE_PREVIEW_SIZE_VALS[$i]}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Sizes are reused within one confirmation screen only: the caller declares
+# _MOLE_PREVIEW_SIZE_KEYS/_VALS local (_batch_preview_and_confirm does), so a
+# redraw after personal-data review reuses that screen's sizes and the next
+# invocation measures every path afresh. Rows publish in the reviewed order.
 # Workers only prepare display text; deletion authority is never shared here.
 _uninstall_print_preview_paths() {
     local files="$1" prefix="$2" path text rc=0 finished="" pid index=0
-    local -a paths=() pids=()
+    local cached_kb="" measured_line=""
+    local -a paths=() pids=() worker_paths=() worker_slots=() outputs=()
     while IFS= read -r path; do
         [[ -z "$path" || ! -e "$path" ]] || paths+=("$path")
     done <<< "$files"
     [[ ${#paths[@]} -gt 0 ]] || return 0
     if [[ ${#paths[@]} -le 3 ]]; then
         for path in "${paths[@]}"; do
-            text=$(format_uninstall_preview_path "$path") || return $?
+            if cached_kb=$(_uninstall_preview_cache_lookup "$path"); then
+                text=$(format_uninstall_preview_path "$path" "$cached_kb") || return $?
+            else
+                measured_line=$(_uninstall_measure_preview_path_line "$path") || return $?
+                text="${measured_line#*$'\t'}"
+                _MOLE_PREVIEW_SIZE_KEYS+=("$path")
+                _MOLE_PREVIEW_SIZE_VALS+=("${measured_line%%$'\t'*}")
+            fi
             printf '%b%s\n' "$prefix" "$text"
         done
         return 0
@@ -300,9 +335,19 @@ _uninstall_print_preview_paths() {
     trap 'rc=130' INT
     trap 'rc=143' TERM
     for path in "${paths[@]}"; do
+        if cached_kb=$(_uninstall_preview_cache_lookup "$path"); then
+            outputs[index]=$(format_uninstall_preview_path "$path" "$cached_kb") || {
+                rc=$?
+                break
+            }
+            index=$((index + 1))
+            continue
+        fi
         [[ $rc -eq 0 ]] || break
-        (format_uninstall_preview_path "$path" > "$result_dir/$index") < /dev/null &
+        (_uninstall_measure_preview_path_line "$path" > "$result_dir/$index") < /dev/null &
         pids+=("$!")
+        worker_paths+=("$path")
+        worker_slots+=("$index")
         index=$((index + 1))
         if [[ ${#pids[@]} -ge 4 ]]; then
             worker_rc=0
@@ -327,13 +372,23 @@ _uninstall_print_preview_paths() {
         done
     done
     if [[ $rc -eq 0 ]]; then
-        for ((index = 0; index < ${#paths[@]}; index++)); do
-            if [[ ! -f "$result_dir/$index" ]]; then
+        local w_i=0 w_slot
+        while ((w_i < ${#worker_slots[@]})); do
+            w_slot="${worker_slots[$w_i]}"
+            if [[ ! -f "$result_dir/$w_slot" ]]; then
                 rc=1
                 break
             fi
-            text=$(< "$result_dir/$index")
-            printf '%b%s\n' "$prefix" "$text"
+            text=$(< "$result_dir/$w_slot")
+            _MOLE_PREVIEW_SIZE_KEYS+=("${worker_paths[$w_i]}")
+            _MOLE_PREVIEW_SIZE_VALS+=("${text%%$'\t'*}")
+            outputs[w_slot]="${text#*$'\t'}"
+            w_i=$((w_i + 1))
+        done
+    fi
+    if [[ $rc -eq 0 ]]; then
+        for ((index = 0; index < ${#paths[@]}; index++)); do
+            printf '%b%s\n' "$prefix" "${outputs[$index]}"
         done
     fi
     rm -rf -- "$result_dir" # SAFE: private temporary worker-output directory created in this invocation
@@ -1320,48 +1375,61 @@ _uninstall_materialize_complete_pkg_apps() {
     return 0
 }
 
+# Sets _UNINSTALL_INFO_PLIST_REPLY instead of printing, so a scan over every
+# installed app resolves each plist without a subshell.
+_UNINSTALL_INFO_PLIST_REPLY=""
+_uninstall_resolve_candidate_info_plist() {
+    local app="$1"
+    local info="$app/Contents/Info.plist"
+    _UNINSTALL_INFO_PLIST_REPLY=""
+    # PlayCover bundles are flat, with the plist at the bundle root (#1715).
+    mole_is_playcover_app "$app" && info="$app/Info.plist"
+    if [[ -f "$info" ]]; then
+        _UNINSTALL_INFO_PLIST_REPLY="$info"
+        return 0
+    fi
+    # iOS and iPadOS apps installed on Apple Silicon have no Contents/ at
+    # all: the real plist sits at Wrapper/<name>.app/Info.plist (#1339).
+    local wrapped=""
+    for wrapped in "$app"/Wrapper/*.[aA][pP][pP]/Info.plist; do
+        if [[ -f "$wrapped" ]]; then
+            _UNINSTALL_INFO_PLIST_REPLY="$wrapped"
+            return 0
+        fi
+    done
+    return 1
+}
+
 _uninstall_collect_live_sibling_candidate() {
     local app="$1"
     local selected_path="$2"
     local bundle_id_lower="$3"
     local deadline_seconds="$4"
     local missing_info_is_unknown="$5"
+    local pre_bundle="${6:-}"
 
     _uninstall_live_candidate_is_selected "$app" "$selected_path" && return 1
-    local info="$app/Contents/Info.plist"
-    # PlayCover bundles are flat, with the plist at the bundle root (#1715).
-    mole_is_playcover_app "$app" && info="$app/Info.plist"
-    if [[ ! -f "$info" ]]; then
-        # iOS and iPadOS apps installed on Apple Silicon have no Contents/ at
-        # all: the real plist sits at Wrapper/<name>.app/Info.plist. Reading
-        # only the Contents/ path classified every one of them as unreadable,
-        # and a single such app aborted the uninstall of every other app on
-        # the machine (#1339). They are ordinary installs, not a mystery.
-        local wrapped=""
-        for wrapped in "$app"/Wrapper/*.[aA][pP][pP]/Info.plist; do
-            if [[ -f "$wrapped" ]]; then
-                info="$wrapped"
-                break
-            fi
-        done
-        if [[ ! -f "$info" ]]; then
-            if [[ "$missing_info_is_unknown" == true ]]; then
-                debug_log "Sibling receipt app has no verifiable Info.plist: $(mole_terminal_safe_text "$app")"
-                return 2
-            fi
-            return 1
+    local info=""
+    if ! _uninstall_resolve_candidate_info_plist "$app"; then
+        if [[ "$missing_info_is_unknown" == true ]]; then
+            debug_log "Sibling receipt app has no verifiable Info.plist: $(mole_terminal_safe_text "$app")"
+            return 2
         fi
+        return 1
     fi
+    info="$_UNINSTALL_INFO_PLIST_REPLY"
 
     local plist_timeout=""
     local plist_rc=0
-    plist_timeout=$(_mole_timeout_with_deadline \
-        "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$deadline_seconds") || plist_rc=$?
-    local app_bundle=""
-    if [[ $plist_rc -eq 0 ]]; then
-        app_bundle=$(run_with_timeout "$plist_timeout" plutil \
-            -extract CFBundleIdentifier raw "$info" \
-            2> /dev/null) || plist_rc=$?
+    local app_bundle="$pre_bundle"
+    if [[ -z "$app_bundle" ]]; then
+        plist_timeout=$(_mole_timeout_with_deadline \
+            "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$deadline_seconds") || plist_rc=$?
+        if [[ $plist_rc -eq 0 ]]; then
+            app_bundle=$(run_with_timeout "$plist_timeout" plutil \
+                -extract CFBundleIdentifier raw "$info" \
+                2> /dev/null) || plist_rc=$?
+        fi
     fi
     if [[ $plist_rc -ne 0 || -z "$app_bundle" ]]; then
         if mole_rc_timeout_or_signal "$plist_rc"; then
@@ -1460,6 +1528,62 @@ _uninstall_volume_is_unmounted_unreadable_folder() {
     local entry_device="${devices%%$'\n'*}"
     local root_device="${devices#*$'\n'}"
     [[ "$entry_device" =~ ^[0-9]+$ && "$entry_device" == "$root_device" ]]
+}
+
+# Read APFS volume roles once when an unreadable mounted volume is seen.
+# Uses /usr/sbin/diskutil directly so DiskArbitration metadata stays readable
+# without Full Disk Access; errors leave the output empty (fail-closed) while
+# preserving signal exit codes.
+_uninstall_apfs_volume_list() {
+    local deadline_seconds="$1"
+    local probe_timeout="" probe_rc=0
+    probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_MEDIUM_PROBE_SEC" "$deadline_seconds") || return $?
+    local output=""
+    output=$(run_with_timeout "$probe_timeout" /usr/sbin/diskutil apfs list < /dev/null 2> /dev/null) || probe_rc=$?
+    [[ $probe_rc -ge 128 ]] && return "$probe_rc"
+    [[ $probe_rc -eq 0 ]] || return 1
+    printf '%s\n' "$output"
+}
+
+# An unreadable mounted APFS volume with role Backup is a Time Machine
+# destination (#2527): TCC blocks directory listings without Full Disk Access,
+# and Backup-role volumes hold snapshots rather than live installed apps.
+# Only an exact Mount Point match under a (Backup) volume block is skipped;
+# any other role, Snapshot Mount Point, or unknown output stays in scope.
+_uninstall_volume_is_apfs_backup() {
+    local entry="$1"
+    local apfs_list="$2"
+    [[ -n "$entry" && -n "$apfs_list" ]] || return 1
+    [[ -d "$entry" && ! -L "$entry" ]] || return 1
+    [[ ! -r "$entry" || ! -x "$entry" ]] || return 1
+    local target="$entry"
+    while [[ "$target" != "/" && "$target" == */ ]]; do
+        target="${target%/}"
+    done
+    MOLE_APFS_TARGET_MP="$target" /usr/bin/awk '
+        BEGIN { target = ENVIRON["MOLE_APFS_TARGET_MP"] }
+        /APFS Volume Disk \(Role\):/ {
+            is_backup = ($0 ~ /\(Backup\)[[:space:]]*$/)
+            next
+        }
+        /^\+-- Container / {
+            is_backup = 0
+            next
+        }
+        /Snapshot Mount Point:/ {
+            next
+        }
+        /Mount Point:[[:space:]]+/ {
+            mp = $0
+            sub(/^.*Mount Point:[[:space:]]+/, "", mp)
+            sub(/[[:space:]]+$/, "", mp)
+            if (is_backup && mp == target) {
+                found = 1
+                exit 0
+            }
+        }
+        END { exit (found ? 0 : 1) }
+    ' <<< "$apfs_list"
 }
 
 # Return 0 for one or more other live installs, 1 only for a complete
@@ -1564,6 +1688,8 @@ uninstall_live_bundle_has_other_install() {
         # entries ever being visited.
         local -a volume_starts=()
         local volume_entry restore_glob_options="" share_rc=0
+        local apfs_list_loaded=false
+        local apfs_list=""
         if [[ ! -r "$_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT" || ! -x "$_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT" ]]; then
             # An empty glob here would read as "no volumes" and prove absence.
             debug_log "Sibling volumes root cannot be listed: $(mole_terminal_safe_text "$_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT")"
@@ -1596,6 +1722,23 @@ uninstall_live_bundle_has_other_install() {
                     eval "$restore_glob_options"
                     rm -f -- "$volume_roots_file" "$scan_file" "$pkg_paths_file" 2> /dev/null || true # SAFE: exact tracked temp files created above
                     return "$share_rc"
+                fi
+                if [[ -d "$volume_entry" && ! -L "$volume_entry" && (! -r "$volume_entry" || ! -x "$volume_entry") ]]; then
+                    if [[ "$apfs_list_loaded" == false ]]; then
+                        apfs_list_loaded=true
+                        local apfs_rc=0
+                        apfs_list=$(_uninstall_apfs_volume_list "$deadline_seconds") || apfs_rc=$?
+                        if [[ $apfs_rc -ge 128 ]]; then
+                            eval "$restore_glob_options"
+                            rm -f -- "$volume_roots_file" "$scan_file" "$pkg_paths_file" 2> /dev/null || true # SAFE: exact tracked temp files created above
+                            return "$apfs_rc"
+                        fi
+                        [[ $apfs_rc -eq 0 ]] || apfs_list=""
+                    fi
+                    if _uninstall_volume_is_apfs_backup "$volume_entry" "$apfs_list"; then
+                        debug_log "Skipping unreadable APFS Backup volume: $(mole_terminal_safe_text "$volume_entry")"
+                        continue
+                    fi
                 fi
                 volume_starts+=("$volume_entry")
             done
@@ -1656,7 +1799,7 @@ uninstall_live_bundle_has_other_install() {
         _uninstall_materialize_complete_find0 "$scan_file" \
             "$deadline_seconds" "$root" -maxdepth 3 \
             \( -type d -name '.*' ! -iname '*.app' ! -path "$root" -prune \) -o \
-            \( \( -type d -o -type l \) -iname '*.app' \) || scan_rc=$?
+            \( \( -type d -o -type l \) -iname '*.app' -prune \) || scan_rc=$?
         if [[ $scan_rc -eq $MOLE_UNINSTALL_SCAN_PARTIAL ]]; then
             debug_log "Sibling application root scan incomplete (exit $scan_rc): $(mole_terminal_safe_text "$root")"
             # Unreadable subpaths under an app root. The apps this listing did
@@ -1669,39 +1812,118 @@ uninstall_live_bundle_has_other_install() {
             break
         fi
 
+        local -a _sib_apps=() _sib_infos=() _sib_bundles=() _sib_app_slot=()
         while IFS= read -r -d '' app; do
             # Nested helpers belong to their containing app, not a distinct
             # installation root.
             _uninstall_live_candidate_is_nested_app "$root" "$app" && continue
+            _uninstall_live_candidate_is_selected "$app" "$selected_path" && continue
+            local cand_idx=${#_sib_apps[@]}
+            _sib_apps+=("$app")
+            _sib_bundles+=("")
+            local info=""
+            if _uninstall_resolve_candidate_info_plist "$app"; then
+                info="$_UNINSTALL_INFO_PLIST_REPLY"
+                _sib_infos+=("$info")
+                _sib_app_slot+=("$cand_idx")
+            fi
+        done < "$scan_file"
+
+        if [[ ${#_sib_infos[@]} -gt 0 ]]; then
+            local _sib_batch_file="" _sib_batch_rc=0
+            _sib_batch_file=$(create_temp_file) || {
+                result=2
+                break
+            }
+            _mole_plutil_batch_extract_cfbundle_ids "$_sib_batch_file" "$deadline_seconds" "${_sib_infos[@]}" || _sib_batch_rc=$?
+            if [[ $_sib_batch_rc -eq 0 && -f "$_sib_batch_file" ]]; then
+                local _sib_bid="" _sib_bi=0
+                while IFS= read -r _sib_bid && [[ $_sib_bi -lt ${#_sib_app_slot[@]} ]]; do
+                    _sib_bundles[${_sib_app_slot[$_sib_bi]}]="$_sib_bid"
+                    _sib_bi=$((_sib_bi + 1))
+                done < "$_sib_batch_file"
+            fi
+            rm -f -- "$_sib_batch_file" 2> /dev/null || true # SAFE: exact temporary batch plutil output file
+            if mole_rc_timeout_or_signal "$_sib_batch_rc"; then
+                result=$_sib_batch_rc
+                break
+            elif [[ $_sib_batch_rc -ne 0 ]]; then
+                result=2
+                break
+            fi
+        fi
+
+        local _sib_i=0
+        while ((_sib_i < ${#_sib_apps[@]})); do
             local candidate_rc=0
             _uninstall_collect_live_sibling_candidate \
-                "$app" "$selected_path" "$bundle_id_lower" \
-                "$deadline_seconds" false || candidate_rc=$?
+                "${_sib_apps[$_sib_i]}" "$selected_path" "$bundle_id_lower" \
+                "$deadline_seconds" false "${_sib_bundles[$_sib_i]:-}" || candidate_rc=$?
             if [[ $candidate_rc -eq 0 ]]; then
                 result=0
             elif [[ $candidate_rc -ne 1 ]]; then
                 mole_rc_timeout_or_signal "$candidate_rc" && result=$candidate_rc || result=2
                 break
             fi
-        done < "$scan_file"
+            _sib_i=$((_sib_i + 1))
+        done
         { [[ $result -eq 2 ]] || mole_rc_timeout_or_signal "$result"; } && break
     done
 
     if [[ $result -ne 2 ]] && ! mole_rc_timeout_or_signal "$result"; then
         local pkg_app
+        local -a _pkg_apps=() _pkg_infos=() _pkg_bundles=() _pkg_app_slot=()
         while IFS= read -r pkg_app; do
             [[ -n "$pkg_app" ]] || continue
-            local candidate_rc=0
-            _uninstall_collect_live_sibling_candidate \
-                "$pkg_app" "$selected_path" "$bundle_id_lower" \
-                "$deadline_seconds" true || candidate_rc=$?
-            if [[ $candidate_rc -eq 0 ]]; then
-                result=0
-            elif [[ $candidate_rc -ne 1 ]]; then
-                mole_rc_timeout_or_signal "$candidate_rc" && result=$candidate_rc || result=2
-                break
+            _uninstall_live_candidate_is_selected "$pkg_app" "$selected_path" && continue
+            local pkg_idx=${#_pkg_apps[@]}
+            _pkg_apps+=("$pkg_app")
+            _pkg_bundles+=("")
+            local info=""
+            if _uninstall_resolve_candidate_info_plist "$pkg_app"; then
+                info="$_UNINSTALL_INFO_PLIST_REPLY"
+                _pkg_infos+=("$info")
+                _pkg_app_slot+=("$pkg_idx")
             fi
         done < "$pkg_paths_file"
+
+        if [[ ${#_pkg_infos[@]} -gt 0 ]]; then
+            local _pkg_batch_file="" _pkg_batch_rc=0
+            _pkg_batch_file=$(create_temp_file) || result=2
+            if [[ $result -ne 2 ]]; then
+                _mole_plutil_batch_extract_cfbundle_ids "$_pkg_batch_file" "$deadline_seconds" "${_pkg_infos[@]}" || _pkg_batch_rc=$?
+                if [[ $_pkg_batch_rc -eq 0 && -f "$_pkg_batch_file" ]]; then
+                    local _pkg_bid="" _pkg_bi=0
+                    while IFS= read -r _pkg_bid && [[ $_pkg_bi -lt ${#_pkg_app_slot[@]} ]]; do
+                        _pkg_bundles[${_pkg_app_slot[$_pkg_bi]}]="$_pkg_bid"
+                        _pkg_bi=$((_pkg_bi + 1))
+                    done < "$_pkg_batch_file"
+                fi
+                rm -f -- "$_pkg_batch_file" 2> /dev/null || true # SAFE: exact temporary batch plutil output file
+                if mole_rc_timeout_or_signal "$_pkg_batch_rc"; then
+                    result=$_pkg_batch_rc
+                elif [[ $_pkg_batch_rc -ne 0 ]]; then
+                    result=2
+                fi
+            fi
+        fi
+
+        if [[ $result -ne 2 ]] && ! mole_rc_timeout_or_signal "$result"; then
+            local _pkg_i=0
+            while ((_pkg_i < ${#_pkg_apps[@]})); do
+                local candidate_rc=0
+                _uninstall_collect_live_sibling_candidate \
+                    "${_pkg_apps[$_pkg_i]}" "$selected_path" "$bundle_id_lower" \
+                    "$deadline_seconds" true "${_pkg_bundles[$_pkg_i]:-}" || candidate_rc=$?
+                if [[ $candidate_rc -eq 0 ]]; then
+                    result=0
+                elif [[ $candidate_rc -ne 1 ]]; then
+                    mole_rc_timeout_or_signal "$candidate_rc" && result=$candidate_rc || result=2
+                    break
+                fi
+                _pkg_i=$((_pkg_i + 1))
+            done
+        fi
     fi
 
     rm -f -- "$scan_file" "$pkg_paths_file" 2> /dev/null || true # SAFE: exact tracked temp files created above
@@ -1870,7 +2092,10 @@ _uninstall_strip_version_suffix_into() {
     local _strip_value="$2"
     local version_suffixes="Nightly|Beta|Alpha|Dev|Canary|Preview|Insider|Edge|Stable|Release|RC|LTS"
     version_suffixes+="|Developer Edition|Technology Preview"
-    if [[ "$_strip_value" =~ ^(.+)[[:space:]]+(${version_suffixes})$ ]]; then
+    # A trailing release number too ("Alfred 4" is "Alfred", #2027). Broader
+    # than find_app_files, which also wants CFBundleName to agree, because here
+    # a wider match only keeps more of a survivor's data.
+    if [[ "$_strip_value" =~ ^(.+)[[:space:]]+(${version_suffixes}|[0-9]+)$ ]]; then
         _strip_value="${BASH_REMATCH[1]}"
     fi
     printf -v "$1" '%s' "$_strip_value"
@@ -1969,12 +2194,27 @@ _batch_selected_app_plan_matches() {
 _batch_scan_app_details() {
     local _MOLE_BREW_BATCH_LIST_READY=0 _MOLE_BREW_BATCH_LIST="" _MOLE_BREW_BATCH_LIST_RC=0
     local _MOLE_BREW_BATCH_ROOM_READY=0 _MOLE_BREW_BATCH_ROOM_FILE="" _MOLE_BREW_BATCH_ROOM_RC=0
+    local _MOLE_BREW_BATCH_INFO_READY=0 _MOLE_BREW_BATCH_INFO_DIR=""
     local inventory_dir="" scan_rc=0
     local _MOLE_UNINSTALL_DISCOVERY_DEADLINE=$((SECONDS + (2 * MOLE_TIMEOUT_DISK_VERIFY_SEC)))
     if [[ ${#selected_apps[@]} -gt 1 ]] && is_homebrew_available; then
         inventory_dir=$(create_temp_dir) || return 1
         _MOLE_BREW_BATCH_ROOM_FILE="$inventory_dir/caskroom"
         _mole_brew_prepare_batch_inventory || scan_rc=$?
+        if [[ $scan_rc -eq 0 ]]; then
+            local -a _batch_brew_paths=()
+            local _batch_sel _batch_app_path
+            for _batch_sel in "${selected_apps[@]}"; do
+                [[ -n "$_batch_sel" ]] || continue
+                IFS='|' read -r _ _batch_app_path _ <<< "$_batch_sel"
+                [[ -n "$_batch_app_path" ]] && _batch_brew_paths+=("$_batch_app_path")
+            done
+            _MOLE_BREW_BATCH_INFO_DIR="$inventory_dir/info"
+            mkdir -p "$_MOLE_BREW_BATCH_INFO_DIR" || _MOLE_BREW_BATCH_INFO_DIR=""
+            if [[ -n "$_MOLE_BREW_BATCH_INFO_DIR" && ${#_batch_brew_paths[@]} -gt 0 ]]; then
+                _mole_brew_prefetch_cask_info --timeout-to-probe "${_batch_brew_paths[@]}" || scan_rc=$?
+            fi
+        fi
     fi
     if [[ $scan_rc -eq 0 ]]; then
         _batch_scan_app_details_impl || scan_rc=$?
@@ -2114,6 +2354,7 @@ _batch_scan_app_details_impl() {
             sibling_guard="guard_login"
             discovery_app_name=""
             if [[ $live_sibling_rc -eq 0 ]]; then
+                leftover_notes+=("$app_path|Shared leftovers kept because another copy of this app was found")
                 debug_log "Bundle id $bundle_id is shared with a live sibling; removing only the selected app bundle for $app_name"
             else
                 debug_log "Could not rule out other copies of bundle id $bundle_id (scan exit $live_sibling_rc); removing only the selected app bundle for $app_name"
@@ -2420,6 +2661,9 @@ _batch_preview_and_confirm() {
     local -a _review_original_details=("${app_details[@]}")
     local -a _review_auto_files=() _review_personal_files=() _review_app_sizes=()
     local -a _review_personal_paths=() _review_selected_paths=()
+    # Leftover sizes for this confirmation screen only; see
+    # _uninstall_print_preview_paths.
+    local -a _MOLE_PREVIEW_SIZE_KEYS=() _MOLE_PREVIEW_SIZE_VALS=()
     _uninstall_prepare_data_review || return $?
     while true; do
         local size_display=$(bytes_to_human "$((total_estimated_size * 1024))")
@@ -2440,7 +2684,7 @@ _batch_preview_and_confirm() {
             fi
             local display_app_name
             display_app_name=$(_uninstall_display_text "$app_name")
-            echo -e "${BLUE}${ICON_CONFIRM}${NC} ${display_app_name}${brew_tag} ${GRAY}, ${app_size_display}${NC}"
+            echo -e "${BLUE}${ICON_CONFIRM}${NC} ${display_app_name}${brew_tag} ${GRAY}· ${app_size_display}${NC}"
 
             # Show detailed file list for ALL apps (brew casks leave user data behind)
             local system_files=$(decode_file_list "$encoded_system_files" "$app_name")
@@ -2483,15 +2727,31 @@ _batch_preview_and_confirm() {
                     kept_data=$(append_line "$kept_data" "$personal_path")
                 fi
             done
+            # The D key changes this choice, so its hint sits on the first
+            # personal-data heading rather than on a line of its own. Without
+            # a terminal there is no prompt to press it at.
+            local personal_hint=""
+            if [[ -t 0 || "${MOLE_TEST_MODE:-0}" == "1" ]]; then
+                personal_hint="${GRAY}, press ${NC}D${GRAY} to choose:${NC}"
+            fi
             if [[ -n "$removed_data" ]]; then
-                echo -e "\n${PURPLE_BOLD}Personal data to remove:${NC}"
+                if [[ -n "$personal_hint" ]]; then
+                    echo -e "\n${PURPLE_BOLD}Personal data to remove${NC}${personal_hint}"
+                    personal_hint=""
+                else
+                    echo -e "\n${PURPLE_BOLD}Personal data to remove:${NC}"
+                fi
                 _uninstall_print_preview_paths "$removed_data" "  ${GREEN}${ICON_SUCCESS}${NC} " || return $?
             fi
             if [[ -n "$kept_data" ]]; then
-                echo -e "\n${GRAY}Personal data kept:${NC}"
+                if [[ -n "$personal_hint" ]]; then
+                    echo -e "\n${GRAY}Personal data kept${NC}${personal_hint}"
+                else
+                    echo -e "\n${GRAY}Personal data kept:${NC}"
+                fi
                 while IFS= read -r personal_path; do
-                    local kept_display="$personal_path" tilde='~'
-                    kept_display="${kept_display/#$HOME/$tilde}"
+                    local kept_display
+                    kept_display=$(mole_tilde_path "$personal_path")
                     printf '  %b%s%b\n' "${GRAY}${ICON_REVIEW} " "$(mole_terminal_safe_text "$kept_display")" "$NC"
                 done <<< "$kept_data"
             fi
@@ -2509,7 +2769,6 @@ _batch_preview_and_confirm() {
         if [[ ${#running_apps[@]} -gt 0 ]]; then
             removal_note+=" ${YELLOW}[Running]${NC}"
         fi
-        [[ ${#_review_personal_paths[@]} -eq 0 ]] || echo -e "${GRAY}D${NC} choose personal data"
 
         # A read from a non-terminal fails and used to become an empty key,
         # which the case below treats as Enter: a script or agent could confirm
@@ -2556,6 +2815,10 @@ _batch_preview_and_confirm() {
             d | D)
                 [[ ${#_review_personal_paths[@]} -gt 0 ]] || return 2
                 _uninstall_choose_personal_data || return $?
+                # The picker restores the screen it left, preview and prompt
+                # included; start the redrawn plan on a clear screen so the
+                # stale one is not left above it.
+                [[ ! -t 1 ]] || clear_screen
                 continue
                 ;;
             "" | $'\n' | $'\r' | y | Y)
@@ -2608,9 +2871,6 @@ _batch_preview_and_confirm() {
 #         total_size_freed, brew_apps_removed,
 #         files_cleaned, total_items (the latter two via dynamic scope)
 _batch_execute_removals() {
-    # See format_uninstall_preview_path: literal ~ in a patsub replacement is
-    # tilde-expanded by bash 5.3+, so route it through a variable.
-    local tilde_display='~'
     local current_index=0
     for detail in "${app_details[@]}"; do
         current_index=$((current_index + 1))
@@ -2816,7 +3076,7 @@ _batch_execute_removals() {
             if [[ ${#app_details[@]} -gt 1 ]]; then
                 _phase_prefix="[$current_index/${#app_details[@]}] "
             fi
-            start_inline_spinner "${_phase_prefix}Removing ${app_name} (${_phase_size})..."
+            start_inline_spinner "${_phase_prefix}Removing $(_uninstall_display_text "$app_name") (${_phase_size})..."
         fi
 
         local used_brew_successfully=false
@@ -2979,7 +3239,7 @@ _batch_execute_removals() {
                 if [[ ${#app_details[@]} -gt 1 ]]; then
                     _phase_prefix="[$current_index/${#app_details[@]}] "
                 fi
-                start_inline_spinner "${_phase_prefix}Cleaning files for ${app_name}..."
+                start_inline_spinner "${_phase_prefix}Cleaning files for $(_uninstall_display_text "$app_name")..."
             fi
             local related_remove_rc=0
             remove_file_list "$related_files" "false" \
@@ -3038,7 +3298,7 @@ _batch_execute_removals() {
 
             _batch_exec_stage="system file removal"
             if [[ -t 1 ]]; then
-                start_inline_spinner "${_phase_prefix}Cleaning system files for ${app_name}..."
+                start_inline_spinner "${_phase_prefix}Cleaning system files for $(_uninstall_display_text "$app_name")..."
             fi
             if [[ "$used_brew_successfully" == "true" ]]; then
                 local system_remove_rc=0
@@ -3093,7 +3353,7 @@ _batch_execute_removals() {
             # "Removed 1 app" line, so a standalone success line above the
             # box would just duplicate it.
             if [[ -t 1 && ${#app_details[@]} -gt 1 ]]; then
-                echo -e "${GREEN}${ICON_SUCCESS}${NC} [$current_index/${#app_details[@]}] ${app_name}"
+                echo -e "${GREEN}${ICON_SUCCESS}${NC} [$current_index/${#app_details[@]}] $(_uninstall_display_text "$app_name")"
             fi
 
             # Include retained ownership refusals from every removal pass once.
@@ -3146,10 +3406,10 @@ _batch_execute_removals() {
                             fi
                             ;;
                     esac
-                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $kept_label: ${_lpath/#$HOME/$tilde_display}"
+                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $kept_label: $(mole_tilde_path "$_lpath")"
                 done
                 if [[ $family_kept_count -eq 1 ]]; then
-                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: ${family_kept_first/#$HOME/$tilde_display}"
+                    echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: $(mole_tilde_path "$family_kept_first")"
                 elif [[ $family_kept_count -gt 1 ]]; then
                     echo -e "  ${YELLOW}${ICON_WARNING}${NC} $family_kept_label: $family_kept_count paths"
                 fi
@@ -3182,18 +3442,8 @@ _batch_execute_removals() {
             success_names+=("$app_name")
             success_dock_targets+=("$app_path|$bundle_id")
             # Check for orphaned system extensions (camera, network, endpoint security, etc.)
-            if mole_is_reverse_dns_bundle_id "$bundle_id" && [[ -d /Library/SystemExtensions ]]; then
-                local system_extension_path=""
-                local has_bundle_system_extension=false
-                while IFS= read -r -d '' system_extension_path; do
-                    if mole_name_starts_with_bundle_id_boundary "$system_extension_path" "$bundle_id"; then
-                        has_bundle_system_extension=true
-                        break
-                    fi
-                done < <(command find /Library/SystemExtensions -maxdepth 3 -name "*.systemextension" -print0 2> /dev/null)
-                if [[ "$has_bundle_system_extension" == "true" ]]; then
-                    system_extension_warning_apps+=("$app_name")
-                fi
+            if _uninstall_leaves_system_extension "$bundle_id"; then
+                system_extension_warning_apps+=("$app_name")
             fi
         else
             # Stop spinner before printing the failure line so the error
@@ -3201,9 +3451,9 @@ _batch_execute_removals() {
             [[ -t 1 ]] && stop_inline_spinner
             if [[ -t 1 ]]; then
                 if [[ ${#app_details[@]} -gt 1 ]]; then
-                    echo -e "${ICON_ERROR} [$current_index/${#app_details[@]}] ${app_name} ${GRAY}, $reason${NC}"
+                    echo -e "${ICON_ERROR} [$current_index/${#app_details[@]}] $(_uninstall_display_text "$app_name")${GRAY}, $reason${NC}"
                 else
-                    echo -e "${ICON_ERROR} ${app_name} failed: $reason"
+                    echo -e "${ICON_ERROR} $(_uninstall_display_text "$app_name") failed: $reason"
                 fi
                 if [[ -n "${suggestion:-}" ]]; then
                     echo -e "${GRAY}   ${ICON_REVIEW} ${suggestion}${NC}"
@@ -3296,7 +3546,8 @@ _batch_render_summary() {
 
         local failed_names=()
         for item in "${failed_items[@]}"; do
-            local name=${item%%:*}
+            local name
+            name=$(_uninstall_display_text "${item%%:*}")
             failed_names+=("$name")
         done
         local failed_list="${failed_names[*]}"
@@ -3354,7 +3605,7 @@ _batch_render_summary() {
         local idx
         for ((idx = 0; idx < ${#system_extension_warning_apps[@]}; idx++)); do
             [[ $idx -gt 0 ]] && ext_list+=", "
-            ext_list+="${system_extension_warning_apps[idx]}"
+            ext_list+="$(_uninstall_display_text "${system_extension_warning_apps[idx]}")"
         done
 
         summary_details+=("${ICON_REVIEW} System extensions may remain after removal: ${YELLOW}${ext_list}${NC}")
@@ -3413,6 +3664,20 @@ _batch_log_brew_autoremove() {
         [[ "$keg" == /* ]] || continue
         log_operation "${MOLE_CURRENT_COMMAND:-uninstall}" "REMOVED" "$keg" "brew autoremove"
     done <<< "$output"
+}
+
+# An app's system extension outlives the app: macOS keeps it activated under
+# /Library/SystemExtensions/<UUID>/ until it is removed in System Settings or
+# with systemextensionsctl, and Mole only says so. Driver extensions end in
+# .dext, not .systemextension: Logitech G HUB's HID filter and audio override
+# stayed activated with no warning (#2131).
+_uninstall_leaves_system_extension() {
+    local bundle_id="$1" root="${2:-/Library/SystemExtensions}" extension_path=""
+    mole_is_reverse_dns_bundle_id "$bundle_id" && [[ -d "$root" ]] || return 1
+    while IFS= read -r -d '' extension_path; do
+        mole_name_starts_with_bundle_id_boundary "$extension_path" "$bundle_id" && return 0
+    done < <(command find "$root" -maxdepth 3 \( -name "*.systemextension" -o -name "*.dext" \) -print0 2> /dev/null)
+    return 1
 }
 
 batch_uninstall_applications() {

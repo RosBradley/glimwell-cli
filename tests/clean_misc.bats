@@ -136,6 +136,102 @@ EOF
     [[ "$output" != *"--entries vms"* ]] || return 1
 }
 
+@test "clean_tart_caches adds the reclaimed bytes to the run totals (#2045)" {
+    rm -rf "$HOME/.tart" "$HOME/tart-payload"
+    mkdir -p "$HOME/.tart/cache/OCIs"
+    : > "$HOME/tart-payload"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+get_path_size_kb() { [[ -e "$HOME/tart-payload" ]] && echo 4096 || echo 1024; }
+run_with_timeout() { shift; "$@"; }
+tart() { rm -f "$HOME/tart-payload"; }
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+clean_tart_caches
+printf 'TOTALS=%s:%s:%s\n' "$files_cleaned" "$total_size_cleaned" "$total_items"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Tart caches · pruned"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"TOTALS=0:3072:1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_tart_caches logs a successful prune in operations.log (#2056)" {
+    rm -rf "$HOME/.tart"
+    mkdir -p "$HOME/.tart/cache/OCIs"
+    local script="$HOME/tart-oplog.sh"
+    cat > "$script" << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+get_path_size_kb() { echo 1024; }
+run_with_timeout() { shift; "$@"; }
+tart() { return "$TART_PRUNE_RC"; }
+log_operation() { echo "OPLOG:$2|$3|$4"; }
+clean_tart_caches
+EOF
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false TART_PRUNE_RC=0 \
+        /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Tart caches · pruned"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"OPLOG:REMOVED|$HOME/.tart/cache|owner command: Tart caches"* ]] || { echo "$output"; return 1; }
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" DRY_RUN=false TART_PRUNE_RC=7 \
+        /bin/bash --noprofile --norc "$script"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Tart caches · prune failed"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"OPLOG:"* ]] || { echo "$output"; return 1; }
+}
+
+@test "clean_tart_caches keeps the prune log when TERM interrupts post-prune sizing" {
+    local case_home="$BATS_TEST_TMPDIR/tart-oplog"
+    mkdir -p "$case_home/.tart/cache/OCIs"
+    # shellcheck disable=SC2016  # Body is written to the fake script verbatim.
+    mole_test_fake_command tart 'printf "%s\n" "$*" > "$HOME/tart-pruned"'
+
+    run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" MOLE_CURRENT_COMMAND=clean \
+        MOLE_DRY_RUN=0 MO_NO_OPLOG=0 /bin/bash --noprofile --norc << 'EOF'
+source "$PROJECT_ROOT/bin/clean.sh"
+CLEAN_STATUS_ON_SUCCESS=done
+mole_report_program_status() { printf 'clean status: %s\n' "$1"; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+get_path_size_kb() {
+    if [[ -f "$HOME/tart-pruned" ]]; then
+        # Inside the sizing subshell, $$ still names the shell with the TERM trap.
+        kill -TERM "$$" || return $?
+    fi
+    echo 1024
+}
+clean_tart_caches
+EOF
+
+    [ "$status" -eq 143 ] || { printf 'Expected exit 143, got %s\n%s\n' "$status" "$output"; return 1; }
+    [[ "$output" == *"clean status: idle"* ]] || { echo "$output"; return 1; }
+    [ "$(< "$case_home/tart-pruned")" = "prune --entries caches --older-than 30" ] || return 1
+
+    local oplog="$case_home/Library/Logs/mole/operations.log"
+    [ "$(wc -l < "$oplog")" -eq 1 ] || { echo "Expected one operation log row"; cat "$oplog"; return 1; }
+    [[ "$(< "$oplog")" == *"] [clean] REMOVED $case_home/.tart/cache (owner command: Tart caches)" ]]
+}
+
 @test "clean_tart_caches stops when the native prune is interrupted" {
     # Ctrl-C while `tart prune` holds the terminal reaches only the child. A
     # signal stops cleanup before the size recount; a plain failure or a
@@ -338,6 +434,74 @@ EOF
     [ -z "$output" ] || return 1
 }
 
+@test "clean_tart_caches tolerates non-signal size failures before and after prune" {
+    local phase size_rc case_home want_timeouts
+    for size_rc in 1 124 130; do
+        for phase in dry pre post; do
+            case_home="$BATS_TEST_TMPDIR/tart-$phase-$size_rc"
+            mkdir -p "$case_home/.tart/cache/OCIs"
+
+            run env HOME="$case_home" PROJECT_ROOT="$PROJECT_ROOT" PHASE="$phase" SIZE_RC="$size_rc" \
+                MOLE_CURRENT_COMMAND=clean MOLE_CLEAN_CANCEL_STATUS=0 MOLE_CLEAN_SIZING_TIMEOUTS=0 \
+                /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+if [[ "$PHASE" == "dry" ]]; then
+    DRY_RUN=true
+else
+    DRY_RUN=false
+fi
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+note_activity() { :; }
+debug_log() { :; }
+pgrep() { return 1; }
+is_path_whitelisted() { return 1; }
+bytes_to_human() { echo "4MB"; }
+run_with_timeout() { shift; "$@"; }
+tart() { : > "$HOME/tart-called"; return 0; }
+get_path_size_kb() {
+    if [[ "$PHASE" == "post" && ! -e "$HOME/tart-called" ]]; then
+        echo 4096
+        return 0
+    fi
+    return "$SIZE_RC"
+}
+rc=0
+clean_tart_caches || rc=$?
+printf 'RC=%s CANCEL=%s TIMEOUTS=%s\n' "$rc" "${MOLE_CLEAN_CANCEL_STATUS:-0}" "${MOLE_CLEAN_SIZING_TIMEOUTS:-0}"
+EOF
+
+            [ "$status" -eq 0 ] || { echo "$phase/$size_rc: $output"; return 1; }
+            if [[ "$size_rc" -eq 130 ]]; then
+                [[ "$output" == *"RC=130 CANCEL=130"* ]] || { echo "$output"; return 1; }
+                if [[ "$phase" != "post" ]]; then
+                    [ ! -e "$case_home/tart-called" ] || return 1
+                else
+                    [ -e "$case_home/tart-called" ] || return 1
+                    [[ "$output" == *"Tart caches · pruned"* ]] || { echo "$output"; return 1; }
+                fi
+            else
+                want_timeouts=0
+                if [[ "$size_rc" -eq 124 ]]; then
+                    want_timeouts=1
+                fi
+                [[ "$output" == *"RC=0 CANCEL=0 TIMEOUTS=$want_timeouts"* ]] || { echo "$output"; return 1; }
+                if [[ "$phase" == "dry" ]]; then
+                    [[ "$output" == *"would prune items older than 30 days"* ]] || { echo "$output"; return 1; }
+                    [[ "$output" != *"size unknown"* ]] || { echo "$output"; return 1; }
+                    [ ! -e "$case_home/tart-called" ] || return 1
+                else
+                    [ -e "$case_home/tart-called" ] || return 1
+                    [[ "$output" == *"Tart caches · pruned"* ]] || { echo "$output"; return 1; }
+                    [[ "$output" != *"reclaimed"* ]] || { echo "$output"; return 1; }
+                fi
+            fi
+        done
+    done
+}
+
 @test "clean_note_apps calls expected caches" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -489,15 +653,16 @@ EOF
     [[ "$output" == *"WakaTime cache"* ]]
 }
 
-@test "clean_shell_utils calls expected caches" {
+@test "clean_shell_utils calls expected caches and keeps wget's HSTS database" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/clean/app_caches.sh"
-safe_clean() { echo "$2"; }
+safe_clean() { echo "$*"; }
 clean_shell_utils
 EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"Zsh completion cache"* ]] || return 1
-    [[ "$output" == *"wget HSTS cache"* ]]
+    # ~/.wget-hsts holds the HSTS policies sites sent wget, not cached data.
+    [[ "$output" != *".wget-hsts"* ]]
 }

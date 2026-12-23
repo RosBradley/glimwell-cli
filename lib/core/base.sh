@@ -3,6 +3,11 @@
 # Core definitions, constants, and basic utility functions used by all modules
 
 set -euo pipefail
+# An exported SHELLOPTS=noclobber or a BASH_ENV running `set -C` reaches every
+# Mole script, and `>` into a file mktemp already created then fails with
+# "cannot overwrite existing file". Mole writes its own scratch and rewrite
+# files that way in many places, so noclobber is turned off once at load.
+set +C
 
 # Prevent multiple sourcing
 if [[ -n "${MOLE_BASE_LOADED:-}" ]]; then
@@ -63,7 +68,7 @@ else
     readonly PURPLE="${ESC}[0;38;5;30m"
     readonly PURPLE_BOLD="${ESC}[1;38;5;30m"
     readonly RED="${ESC}[0;31m"
-    readonly GRAY="${ESC}[0;38;5;244m"
+    readonly GRAY="${ESC}[0;2m"
     readonly NC="${ESC}[0m"
 fi
 unset mole_color
@@ -104,23 +109,45 @@ mole_pgrep_any() {
     return "$aggregate_rc"
 }
 
+# Filter harmless unreachable-mount warnings (`lsof: WARNING: can't stat() <type>
+# file system <mount>` and their indented continuations) from an lsof stderr file.
+# Returns 0 if any other diagnostic (such as `can't opendir()`) remains.
+_mole_lsof_stderr_has_error() {
+    local error_file="$1"
+    [[ -s "$error_file" ]] || return 1
+    local line skipping=false
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == "lsof: WARNING: can't stat() "*" file system "* ]]; then
+            skipping=true
+            continue
+        fi
+        if [[ "$skipping" == true && ("$line" == " "* || "$line" == $'\t'*) ]]; then
+            continue
+        fi
+        skipping=false
+        [[ -n "$line" ]] && return 0
+    done < "$error_file"
+    return 1
+}
+
 # ============================================================================
 # Icon Definitions
 # ============================================================================
-readonly ICON_CONFIRM="◎"
-readonly ICON_ADMIN="⚙"
-readonly ICON_SUCCESS="✓"
-readonly ICON_ERROR="☻"
-readonly ICON_WARNING="◎"
-readonly ICON_EMPTY="○"
-readonly ICON_SOLID="●"
-readonly ICON_LIST="•"
-readonly ICON_SUBLIST="↳"
-readonly ICON_ARROW="➤"
-readonly ICON_DRY_RUN="○"
-readonly ICON_REVIEW="⊙"
-readonly ICON_NAV_UP="↑"
-readonly ICON_NAV_DOWN="↓"
+# Write UTF-8 icons as bytes so Bash 3.2 can parse this file in EUC-JP.
+readonly ICON_CONFIRM=$'\342\227\216'
+readonly ICON_ADMIN=$'\342\232\231'
+readonly ICON_SUCCESS=$'\342\234\223'
+readonly ICON_ERROR=$'\342\230\273'
+readonly ICON_WARNING=$'\342\227\216'
+readonly ICON_EMPTY=$'\342\227\213'
+readonly ICON_SOLID=$'\342\227\217'
+readonly ICON_LIST=$'\342\200\242'
+readonly ICON_SUBLIST=$'\342\206\263'
+readonly ICON_ARROW=$'\342\236\244'
+readonly ICON_DRY_RUN=$'\342\227\213'
+readonly ICON_REVIEW=$'\342\212\231'
+readonly ICON_NAV_UP=$'\342\206\221'
+readonly ICON_NAV_DOWN=$'\342\206\223'
 
 # ============================================================================
 # LaunchServices Utility
@@ -173,8 +200,35 @@ readonly MOLE_ONE_GB_BYTES=1000000000
 # Whitelist Configuration
 # ============================================================================
 readonly FINDER_METADATA_SENTINEL="FINDER_METADATA"
+readonly DS_STORE_SENTINEL="DS_STORE"
+# Format 2 splits the old combined FINDER_METADATA row into two independent
+# default-protected options: Finder metadata (AppleDouble `._*`) and .DS_Store.
+readonly WHITELIST_CLEAN_FORMAT_VERSION=2
+readonly WHITELIST_CLEAN_FORMAT_PREFIX="# mole_whitelist_format="
+
+is_mole_whitelist_sentinel() {
+    [[ "$1" == "$FINDER_METADATA_SENTINEL" || "$1" == "$DS_STORE_SENTINEL" ]]
+}
+
+# Prints a non-negative integer when $1 is a clean-whitelist format header.
+mole_whitelist_format_from_comment() {
+    local line="$1"
+    local detected
+    [[ "$line" == "${WHITELIST_CLEAN_FORMAT_PREFIX}"* ]] || return 0
+    detected="${line#"$WHITELIST_CLEAN_FORMAT_PREFIX"}"
+    # shellcheck disable=SC2295
+    detected="${detected#"${detected%%[![:space:]]*}"}"
+    # shellcheck disable=SC2295
+    detected="${detected%"${detected##*[![:space:]]}"}"
+    [[ "$detected" =~ ^[0-9]+$ ]] || return 0
+    printf '%s\n' "$detected"
+}
+
 declare -a DEFAULT_WHITELIST_PATTERNS=(
-    "$HOME/Library/Caches/ms-playwright*"
+    # Exact root, not ms-playwright*: the glob also covered Playwright MCP's
+    # profiles, so their cache leaves were never cleaned. should_protect_path
+    # keeps every ms-playwright* folder either way.
+    "$HOME/Library/Caches/ms-playwright"
     "$HOME/Library/Caches/camoufox*"
     "$HOME/Library/Caches/Cypress*"
     "$HOME/.gradle/caches/*"
@@ -186,10 +240,12 @@ declare -a DEFAULT_WHITELIST_PATTERNS=(
     "$HOME/Library/Caches/JetBrains*"
     "$HOME/Library/Caches/com.jetbrains.toolbox*"
     "$HOME/Library/Caches/tealdeer/tldr-pages"
+    "$HOME/Library/Caches/tlrc"
     "$HOME/Library/Application Support/JetBrains*"
     "$HOME/Library/Caches/com.apple.finder"
     "$HOME/Library/Mobile Documents*"
     "$FINDER_METADATA_SENTINEL"
+    "$DS_STORE_SENTINEL"
 )
 
 declare -a DEFAULT_OPTIMIZE_WHITELIST_PATTERNS=(
@@ -197,11 +253,12 @@ declare -a DEFAULT_OPTIMIZE_WHITELIST_PATTERNS=(
 
 # Safety patterns always merge into an existing user whitelist file.
 # Replacement semantics (V1.7.5+) treat the file as the complete set, so
-# protections added later (FINDER_METADATA in V1.9.9) never reached users who
-# already had a whitelist. Only hard safety belongs here; optional convenience
-# defaults stay in DEFAULT_WHITELIST_PATTERNS and remain fully replaceable.
+# protections added later never reached users who already had a whitelist.
+# Only hard safety belongs here; optional convenience defaults stay in
+# DEFAULT_WHITELIST_PATTERNS and remain replaceable once format 2 records the
+# user's explicit choice (pre-split files migrate both FINDER_METADATA and
+# DS_STORE below).
 declare -a SAFETY_WHITELIST_PATTERNS=(
-    "$FINDER_METADATA_SENTINEL"
     # `clean_user_essentials` sweeps every child of ~/Library/Caches, so a row
     # that only lives in DEFAULT_WHITELIST_PATTERNS stops protecting these the
     # moment a user saves one custom entry. Removing them breaks macOS search,
@@ -226,6 +283,13 @@ declare -a SAFETY_WHITELIST_PATTERNS=(
     "$HOME/Library/Caches/pypoetry/virtualenvs*"
     "$HOME/Library/Caches/org.R-project.R/R/renv/*"
     "$HOME/Library/Caches/pnpm/dlx*"
+    # With install.cache on, PDM installs each wheel once under packages/ and
+    # project environments symlink into it by default; its docs warn that
+    # deleting it by hand may break projects. plugins/ holds what `pdm install
+    # --plugins` installed for each project. `pdm cache clear` keeps the
+    # packages still in use and never touches plugins/.
+    "$HOME/Library/Caches/pdm/packages*"
+    "$HOME/Library/Caches/pdm/plugins*"
     # llama.cpp downloads `-hf` model weights (multi-GB GGUF files) into its
     # default LLAMA_CACHE here; they are user-chosen models, not a cache that
     # rebuilds on its own. Mole Mac blocks the same folder (2026-10-29).
@@ -303,8 +367,13 @@ mole_go_cache_root() {
 
     local cache_root=""
     local resolver_rc=0
-    cache_root=$(run_with_timeout "${MOLE_TIMEOUT_QUICK_DETECT_SEC:-3}" \
-        go env "$cache_kind" 2> /dev/null) || resolver_rc=$?
+    # Cleanup must use the Go that is already installed; a go.mod toolchain
+    # line or a user GOTOOLCHAIN setting must not start a download.
+    cache_root=$(
+        export GOTOOLCHAIN=local
+        run_with_timeout "${MOLE_TIMEOUT_QUICK_DETECT_SEC:-3}" \
+            go env "$cache_kind" 2> /dev/null
+    ) || resolver_rc=$?
     [[ $resolver_rc -eq 0 ]] || return "$resolver_rc"
 
     [[ "$cache_root" == /* && ! "$cache_root" =~ [[:cntrl:]] ]] || return 1
@@ -347,41 +416,63 @@ mole_deno_cache_root() {
     printf '%s\n' "$cache_root"
 }
 
-# Append any missing SAFETY_WHITELIST_PATTERNS to WHITELIST_PATTERNS.
-# When CURRENT_WHITELIST_PATTERNS is declared (manage UI), keep it in sync.
-ensure_safety_whitelist_patterns() {
-    local safety existing found
-    [[ ${#SAFETY_WHITELIST_PATTERNS[@]} -eq 0 ]] && return 0
+# Append $1 to WHITELIST_PATTERNS when missing. When
+# CURRENT_WHITELIST_PATTERNS is declared (manage UI), keep it in sync.
+mole_append_whitelist_pattern() {
+    local pattern="$1"
+    local existing found
+    found=false
+    if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
+        for existing in "${WHITELIST_PATTERNS[@]}"; do
+            if [[ "$existing" == "$pattern" ]]; then
+                found=true
+                break
+            fi
+        done
+    fi
+    if [[ "$found" == "false" ]]; then
+        WHITELIST_PATTERNS+=("$pattern")
+    fi
 
-    for safety in "${SAFETY_WHITELIST_PATTERNS[@]}"; do
+    if declare -p CURRENT_WHITELIST_PATTERNS &> /dev/null 2>&1; then
         found=false
-        if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
-            for existing in "${WHITELIST_PATTERNS[@]}"; do
-                if [[ "$existing" == "$safety" ]]; then
+        if [[ ${#CURRENT_WHITELIST_PATTERNS[@]} -gt 0 ]]; then
+            for existing in "${CURRENT_WHITELIST_PATTERNS[@]}"; do
+                if [[ "$existing" == "$pattern" ]]; then
                     found=true
                     break
                 fi
             done
         fi
         if [[ "$found" == "false" ]]; then
-            WHITELIST_PATTERNS+=("$safety")
+            CURRENT_WHITELIST_PATTERNS+=("$pattern")
         fi
+    fi
+}
 
-        if declare -p CURRENT_WHITELIST_PATTERNS &> /dev/null 2>&1; then
-            found=false
-            if [[ ${#CURRENT_WHITELIST_PATTERNS[@]} -gt 0 ]]; then
-                for existing in "${CURRENT_WHITELIST_PATTERNS[@]}"; do
-                    if [[ "$existing" == "$safety" ]]; then
-                        found=true
-                        break
-                    fi
-                done
-            fi
-            if [[ "$found" == "false" ]]; then
-                CURRENT_WHITELIST_PATTERNS+=("$safety")
-            fi
-        fi
+# Append any missing SAFETY_WHITELIST_PATTERNS to WHITELIST_PATTERNS.
+# When CURRENT_WHITELIST_PATTERNS is declared (manage UI), keep it in sync.
+ensure_safety_whitelist_patterns() {
+    local safety
+    [[ ${#SAFETY_WHITELIST_PATTERNS[@]} -eq 0 ]] && return 0
+
+    for safety in "${SAFETY_WHITELIST_PATTERNS[@]}"; do
+        mole_append_whitelist_pattern "$safety"
     done
+}
+
+# A pre-split clean whitelist (no format 2 header) treated FINDER_METADATA as
+# both AppleDouble metadata and .DS_Store, and pre-V1.9.9 files predated the
+# sentinel (#1396). Keep both protections for pre-format-2 files, while letting
+# format 2 files turn either row off independently without reviving unchecked
+# checkboxes on reload.
+migrate_pre_split_ds_store_whitelist() {
+    local format_version="${1:-0}"
+    if [[ "$format_version" =~ ^[0-9]+$ ]] && ((format_version >= WHITELIST_CLEAN_FORMAT_VERSION)); then
+        return 0
+    fi
+    mole_append_whitelist_pattern "$FINDER_METADATA_SENTINEL"
+    mole_append_whitelist_pattern "$DS_STORE_SENTINEL"
 }
 
 # 0 when the file can be opened for reading. Existing is not enough: a list the
@@ -489,14 +580,19 @@ load_mole_whitelist() {
     local whitelist_state=0
     mole_whitelist_file_state "$whitelist_file" || whitelist_state=$?
     [[ $whitelist_state -ne 2 ]] || return 1
+    local format_version=0
     if [[ $whitelist_state -eq 0 ]]; then
-        local line duplicate existing
+        local line duplicate existing detected
         while IFS= read -r line || [[ -n "$line" ]]; do
             # shellcheck disable=SC2295
             line="${line#"${line%%[![:space:]]*}"}"
             # shellcheck disable=SC2295
             line="${line%"${line##*[![:space:]]}"}"
-            [[ -z "$line" || "$line" =~ ^# ]] && continue
+            if [[ -z "$line" || "$line" =~ ^# ]]; then
+                detected=$(mole_whitelist_format_from_comment "$line")
+                [[ -n "$detected" ]] && format_version="$detected"
+                continue
+            fi
 
             [[ "$line" == ~* ]] && line="${line/#~/$MOLE_USER_HOME}"
             line="${line//\$HOME/$MOLE_USER_HOME}"
@@ -506,7 +602,7 @@ load_mole_whitelist() {
                 continue
             fi
 
-            if [[ "$line" != "$FINDER_METADATA_SENTINEL" ]]; then
+            if ! is_mole_whitelist_sentinel "$line"; then
                 if [[ "$line" =~ [[:cntrl:]] ]]; then
                     WHITELIST_WARNINGS+=("Invalid path format: $line")
                     continue
@@ -527,6 +623,19 @@ load_mole_whitelist() {
                 / | /System | /System/* | /bin | /bin/* | /sbin | /sbin/* | /usr/bin | /usr/bin/* | /usr/sbin | /usr/sbin/* | /etc | /etc/* | /var/db | /var/db/*)
                     WHITELIST_WARNINGS+=("Protected system path: $line")
                     continue
+                    ;;
+            esac
+
+            # Rows an older editor saved are read the way the editor now shows
+            # them, so a row that looks checked protects what it names: the
+            # Playwright glob also hid ms-playwright-mcp's cache leaves (#2199),
+            # and the iOS-only DeviceSupport row now covers every platform.
+            case "$line" in
+                "$MOLE_USER_HOME/Library/Caches/ms-playwright*")
+                    line="$MOLE_USER_HOME/Library/Caches/ms-playwright"
+                    ;;
+                "$MOLE_USER_HOME/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*")
+                    line="$MOLE_USER_HOME/Library/Developer/Xcode/* DeviceSupport/*/Symbols/System/Library/Caches/*"
                     ;;
             esac
 
@@ -559,6 +668,9 @@ load_mole_whitelist() {
 
     # Existing user files replace convenience defaults; hard safety entries
     # remain enforced for every command that loads this shared policy.
+    # Migrate before safety merge so a pre-split file keeps .DS_Store
+    # protection even when FINDER_METADATA was only added by safety.
+    migrate_pre_split_ds_store_whitelist "$format_version"
     ensure_safety_whitelist_patterns
 }
 
@@ -806,6 +918,59 @@ mole_ascii_lowercase() {
     printf -v "$1" '%s' "$_lowercase_value"
 }
 
+# Home-root sync client folders. Searching them for build artifacts or
+# project caches would delete files across synced devices or hydrate
+# online-only placeholders; purge and clean both skip them.
+mole_is_home_sync_folder_name() {
+    local lowered=""
+    mole_ascii_lowercase lowered "$1"
+    case "$lowered" in
+        dropbox | "dropbox ("*")" | onedrive | onedrive* | \
+            "google drive" | "google drive"* | "my drive" | \
+            box | "box sync" | mega | megasync | \
+            nutstore | "nutstore files" | nextcloud | pclouddrive)
+            return 0
+            ;;
+    esac
+    case "$1" in
+        "坚果云" | "我的坚果云") return 0 ;;
+    esac
+    return 1
+}
+
+mole_path_in_home_sync_folder() {
+    local path="${1%/}"
+    local home_root="${HOME%/}"
+    local physical_home=""
+    if [[ -d "$home_root" ]]; then
+        physical_home=$(cd -P "$home_root" 2> /dev/null && pwd -P) || physical_home=""
+    fi
+    local candidate=""
+    local physical_path=""
+    if [[ -d "$path" ]]; then
+        physical_path=$(cd -P "$path" 2> /dev/null && pwd -P) || physical_path=""
+    fi
+    local root rel top
+    for candidate in "$path" "$physical_path"; do
+        [[ -n "$candidate" ]] || continue
+        for root in "$home_root" "$physical_home"; do
+            [[ -n "$root" ]] || continue
+            case "$candidate" in
+                "$root/Library/CloudStorage" | "$root/Library/CloudStorage/"* | \
+                    "$root/Library/Mobile Documents" | "$root/Library/Mobile Documents/"*)
+                    return 0
+                    ;;
+                "$root"/?*)
+                    rel="${candidate#"$root"/}"
+                    top="${rel%%/*}"
+                    mole_is_home_sync_folder_name "$top" && return 0
+                    ;;
+            esac
+        done
+    done
+    return 1
+}
+
 # Escape operation records and deletion-log fields at their write boundaries.
 # Control bytes must never create audit records or terminal controls, so each
 # one is written as \n, \r, \t or \xHH. Backslashes stay literal: a name with
@@ -840,11 +1005,21 @@ _mole_escape_log_value() {
 
 # Wait in the owning shell so Bash 3.2 can reap any completed scan worker.
 # The first argument names a caller variable receiving the completed PID;
-# the return status belongs to that worker, or to an interrupted polling sleep.
+# the return status belongs to that worker, or to an interrupted wait/sleep.
+# Wait directly on a single remaining worker so a trapped signal interrupts
+# immediately instead of polling external sleep in Bash 3.2.
 mole_wait_for_any_worker() {
     local _wait_output_name="$1"
     shift
     local _wait_pid _wait_status
+    if [[ $# -eq 1 ]]; then
+        _wait_status=0
+        { wait "$1"; } 2> /dev/null || _wait_status=$?
+        if [[ $_wait_status -lt 128 ]] || ! kill -0 "$1" 2> /dev/null; then
+            printf -v "$_wait_output_name" '%s' "$1"
+        fi
+        return "$_wait_status"
+    fi
     while [[ $# -gt 0 ]]; do
         for _wait_pid in "$@"; do
             if kill -0 "$_wait_pid" 2> /dev/null; then
@@ -852,7 +1027,7 @@ mole_wait_for_any_worker() {
             fi
             printf -v "$_wait_output_name" '%s' "$_wait_pid"
             _wait_status=0
-            wait "$_wait_pid" 2> /dev/null || _wait_status=$?
+            { wait "$_wait_pid"; } 2> /dev/null || _wait_status=$?
             return "$_wait_status"
         done
         sleep 0.02 || return $?
@@ -866,18 +1041,39 @@ get_optimal_parallel_jobs() {
     if [[ -z "${MOLE_CPU_CORES_CACHE:-}" ]]; then
         export MOLE_CPU_CORES_CACHE=$("$SYSCTL_CMD" -n hw.ncpu 2> /dev/null || echo 4)
     fi
+    if [[ -z "${MOLE_MEM_BYTES_CACHE:-}" ]]; then
+        export MOLE_MEM_BYTES_CACHE=$("$SYSCTL_CMD" -n hw.memsize 2> /dev/null || echo 0)
+    fi
+
     local cpu_cores="$MOLE_CPU_CORES_CACHE"
+    [[ "$cpu_cores" =~ ^[0-9]+$ && "$cpu_cores" -ge 1 ]] || cpu_cores=4
+
+    local max_jobs=8
+    local mem_bytes="$MOLE_MEM_BYTES_CACHE"
+    # Tighten parallelism on <= 8 GiB machines to avoid swap and page-cache thrashing.
+    if [[ "$mem_bytes" =~ ^[0-9]+$ && "$mem_bytes" -gt 0 && "$mem_bytes" -le 8589934592 ]]; then
+        max_jobs=4
+    fi
+
+    local jobs
     case "$operation_type" in
         scan | io)
-            echo $((cpu_cores * 2))
+            jobs=$((cpu_cores * 2))
             ;;
         compute)
-            echo "$cpu_cores"
+            jobs="$cpu_cores"
             ;;
         *)
-            echo $((cpu_cores + 2))
+            jobs=$((cpu_cores + 2))
             ;;
     esac
+
+    if ((jobs > max_jobs)); then
+        jobs=$max_jobs
+    elif ((jobs < 1)); then
+        jobs=1
+    fi
+    echo "$jobs"
 }
 
 # ============================================================================
@@ -956,11 +1152,13 @@ ensure_user_dir() {
         target_path="${target_path/#\~/$HOME}"
     fi
 
-    mkdir -p "$target_path" 2> /dev/null || true
-
     if ! is_root_user; then
+        [[ -d "$target_path" ]] && return 0
+        mkdir -p "$target_path" 2> /dev/null || true
         return 0
     fi
+
+    mkdir -p "$target_path" 2> /dev/null || true
 
     local sudo_user="${SUDO_USER:-}"
     if [[ -z "$sudo_user" || "$sudo_user" == "root" ]]; then
@@ -1023,8 +1221,19 @@ ensure_user_file() {
         target_path="${target_path/#\~/$HOME}"
     fi
 
-    ensure_user_dir "$(dirname "$target_path")"
-    touch "$target_path" 2> /dev/null || true
+    if ! is_root_user && [[ -f "$target_path" && -w "$target_path" ]]; then
+        return 0
+    fi
+
+    local parent_dir="."
+    if [[ "$target_path" == */* ]]; then
+        parent_dir="${target_path%/*}"
+        [[ -n "$parent_dir" ]] || parent_dir="/"
+    fi
+    ensure_user_dir "$parent_dir"
+    if [[ ! -e "$target_path" ]]; then
+        : >> "$target_path" 2> /dev/null || touch "$target_path" 2> /dev/null || true
+    fi
 
     if ! is_root_user; then
         return 0
@@ -1223,6 +1432,23 @@ percent_encode_path() {
     printf '%s' "$out"
 }
 
+# Print a path with HOME shown as ~, only at a path boundary: a string prefix
+# turned the sibling /Users/tester under HOME /Users/test into ~er. Use this
+# instead of ${path/#$HOME/~}: bash 5.3+ also tilde-expands that literal ~,
+# so the replacement silently becomes a no-op there.
+mole_tilde_path() {
+    local home="${HOME%/}"
+    if [[ -z "$home" ]]; then
+        printf '%s' "$1"
+        return 0
+    fi
+    case "$1" in
+        "$home") printf '%s' '~' ;;
+        "$home"/*) printf '~%s' "${1#"$home"}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
 # Print a path as an OSC 8 file:// hyperlink so terminals keep it clickable
 # even when it contains spaces (auto-detection breaks on whitespace). Shows
 # the ~-abbreviated path; piped output and non-ANSI terminals get plain text.
@@ -1230,7 +1456,8 @@ percent_encode_path() {
 # link to carry the full path, plain text always shows the whole path.
 format_path_link() {
     local path="$1"
-    local display="${path/#$HOME/~}"
+    local display
+    display=$(mole_tilde_path "$path")
     if ! is_ansi_supported 2> /dev/null; then
         printf '%s' "$display"
         return 0
@@ -1247,15 +1474,18 @@ format_path_link() {
 # One review row: "⊙ label · value · fact". On a terminal the label itself
 # links to the path, so the row needs no command or path field; plain output
 # has no links and keeps the path as the last field. path, value and fact
-# may each be empty.
+# may each be empty. A fifth argument of "path" shows the path on a terminal
+# too, for rows whose next step is to go to that folder.
 mole_review_row() {
-    local label="$1" path="${2:-}" value="${3:-}" fact="${4:-}"
+    local label="$1" path="${2:-}" value="${3:-}" fact="${4:-}" show_path="${5:-}"
     local shown="$label" tail=""
     # glimwell: `clean --json` also reports the row as a review event.
     if [[ "${GLIMWELL_CLEAN_JSON:-0}" == "1" ]] && declare -F glimwell_clean_json_review > /dev/null 2>&1; then
         glimwell_clean_json_review "$label" "$path" "$value" "$fact"
     fi
-    if [[ -n "$path" ]]; then
+    if [[ -n "$path" && "$show_path" == "path" ]]; then
+        tail=" · ${GRAY}$(format_path_link "$path" "$(mole_tilde_path "$path")")${NC}"
+    elif [[ -n "$path" ]]; then
         # Settle the check here: inside $(...) stdout is a pipe.
         if is_ansi_supported 2> /dev/null; then
             shown=$(format_path_link "$path" "$label")
@@ -1266,7 +1496,7 @@ mole_review_row() {
     local line="  ${YELLOW}${ICON_REVIEW}${NC} ${shown}"
     [[ -n "$value" ]] && line+=" · ${GREEN}${value}${NC}"
     [[ -n "$fact" ]] && line+=" · ${GRAY}${fact}${NC}"
-    echo -e "${line}${tail}"
+    printf '%s\n' "${line}${tail}"
 }
 
 # "a", "a and b", "a, b and c", then "a, b, c and 2 more".
@@ -1383,6 +1613,18 @@ _mole_darwin_user_temp_dir() {
 # file with one link or an empty folder. Only the Darwin temp root qualifies,
 # never /tmp or a TMPDIR pointed at a user folder. Mole Mac's
 # TemporaryRootLeftoverPolicy applies the same contract.
+_mole_prune_stamp_is_fresh() {
+    local stamp="$1"
+    local max_age_minutes="$2"
+    [[ -f "$stamp" && ! -L "$stamp" ]] || return 1
+    local stamp_mtime stamp_now stamp_age
+    stamp_mtime=$(get_file_mtime "$stamp")
+    stamp_now=$(get_epoch_seconds)
+    [[ "$stamp_mtime" =~ ^[0-9]+$ && "$stamp_now" =~ ^[0-9]+$ && $stamp_mtime -gt 0 && $stamp_now -gt 0 ]] || return 1
+    stamp_age=$((stamp_now - stamp_mtime))
+    [[ $stamp_age -ge 0 && $stamp_age -lt $((max_age_minutes * 60)) ]]
+}
+
 prune_stale_mole_tmpdir_leftovers() {
     local root="${1:-}"
     local max_age_minutes="${MOLE_TEMP_STALE_MINUTES:-1440}"
@@ -1391,6 +1633,13 @@ prune_stale_mole_tmpdir_leftovers() {
     [[ "$max_age_minutes" =~ ^[0-9]+$ ]] || max_age_minutes=1440
     is_root_user && return 0
     [[ -n "$root" && -d "$root" && ! -L "$root" && -O "$root" ]] || return 0
+
+    # Check an owned non-/tmp stamp before running getconf/ps/id on every CLI start.
+    if [[ "$root" != /tmp && "$root" != /private/tmp ]] &&
+        [[ -O "$root/mole.prune-stamp" ]] &&
+        _mole_prune_stamp_is_fresh "$root/mole.prune-stamp" "$max_age_minutes"; then
+        return 0
+    fi
 
     darwin_temp=$(_mole_darwin_user_temp_dir) || return 0
     [[ -n "$darwin_temp" ]] || return 0
@@ -1404,7 +1653,8 @@ prune_stale_mole_tmpdir_leftovers() {
     local live_pids uid
     live_pids=$(ps -axo pid= 2> /dev/null | tr -d ' ') || return 0
     [[ "$live_pids" =~ [0-9] ]] || return 0
-    uid=$(id -u 2> /dev/null) || return 0
+    uid="${EUID:-}"
+    [[ "$uid" =~ ^[0-9]+$ ]] || uid=$(id -u 2> /dev/null) || return 0
     [[ "$uid" =~ ^[0-9]+$ ]] || return 0
 
     # Names stay relative to the root so no path is rebuilt from text. Each
@@ -1423,16 +1673,8 @@ prune_stale_mole_tmpdir_leftovers() {
         # A stamp from the future (the clock was set back) is expired, not
         # fresh, so the age must be 0 <= age < window.
         local stamp="mole.prune-stamp"
-        if [[ -f "$stamp" && ! -L "$stamp" ]]; then
-            local stamp_mtime stamp_now stamp_age
-            stamp_mtime=$(get_file_mtime "$stamp")
-            stamp_now=$(get_epoch_seconds)
-            if [[ "$stamp_mtime" =~ ^[0-9]+$ && "$stamp_now" =~ ^[0-9]+$ && $stamp_mtime -gt 0 && $stamp_now -gt 0 ]]; then
-                stamp_age=$((stamp_now - stamp_mtime))
-                if [[ $stamp_age -ge 0 && $stamp_age -lt $((max_age_minutes * 60)) ]]; then
-                    exit 0
-                fi
-            fi
+        if _mole_prune_stamp_is_fresh "$stamp" "$max_age_minutes"; then
+            exit 0
         fi
 
         # One listing of the root that also answers every attribute question,

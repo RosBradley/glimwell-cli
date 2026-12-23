@@ -94,16 +94,18 @@ type fileEntry struct {
 }
 
 type scanResult struct {
+	directory  directoryVersion
 	State      scanState
 	Entries    []dirEntry
 	LargeFiles []fileEntry
 	TotalSize  int64
 	TotalFiles int64
-	// dedupedHardlink is true when a hardlinked file in this subtree was
-	// counted as zero because another link was seen earlier in the same
-	// scan. Such a result is scan-order dependent and must not be written
-	// to the on-disk cache. In-memory only; never serialized to cacheEntry.
-	dedupedHardlink bool
+	// The overview omits these direct children even when a bounded browse listing drops them.
+	hasOverviewIgnoredDirs bool
+	// hasSharedFiles means this tree encountered a hardlink or a fully
+	// shared clone. Its size depends on identities tracked by this scan,
+	// which a directory cache cannot replay for sibling directories.
+	hasSharedFiles bool
 	// transientFailure is true when some coverage was lost to a failure that
 	// may not recur (see isPermissionFailure). Such a partial result is never
 	// persisted and is always refreshed; a partial result lost only to
@@ -117,14 +119,16 @@ func (r scanResult) persistable() bool {
 }
 
 type cacheEntry struct {
-	State        scanState
-	Entries      []dirEntry
-	LargeFiles   []fileEntry
-	TotalSize    int64
-	TotalFiles   int64
-	ModTime      time.Time
-	ScanTime     time.Time
-	NeedsRefresh bool
+	State                  scanState
+	Entries                []dirEntry
+	LargeFiles             []fileEntry
+	TotalSize              int64
+	TotalFiles             int64
+	DirectoryID            directoryIdentity
+	ModTime                time.Time
+	ScanTime               time.Time
+	NeedsRefresh           bool
+	HasOverviewIgnoredDirs bool
 	// SchemaVersion guards against reusing cache written by an older binary
 	// with different sizing semantics. Entries not at cacheSchemaVersion are
 	// rejected on load. Old caches decode this as 0.
@@ -132,6 +136,7 @@ type cacheEntry struct {
 }
 
 type historyEntry struct {
+	directory     directoryVersion
 	State         scanState
 	Path          string
 	Entries       []dirEntry
@@ -144,6 +149,7 @@ type historyEntry struct {
 	LargeOffset   int
 	NeedsRefresh  bool
 	IsOverview    bool
+	lastAccess    uint64
 }
 
 type scanResultMsg struct {
@@ -205,6 +211,14 @@ type initializeMsg struct{}
 
 type tickMsg time.Time
 
+// A message and not an optimistic status, so the footer shows "Copied" only
+// after pbcopy accepted the text.
+type clipboardResultMsg struct {
+	seq   uint64
+	paths []string
+	err   error
+}
+
 type deleteProgressMsg struct {
 	done         bool
 	err          error
@@ -224,6 +238,7 @@ type model struct {
 	selected            int
 	offset              int
 	status              string
+	scanErr             string
 	totalSize           int64
 	scanning            bool
 	spinner             int
@@ -238,10 +253,15 @@ type model struct {
 	deleteTarget        *dirEntry
 	deleting            bool
 	deleteCount         *int64
+	deleteNotice        string
+	copyNotice          string
+	copySeq             uint64
 	cache               map[string]historyEntry
+	cacheClock          uint64
 	largeSelected       int
 	largeOffset         int
 	overviewSizeCache   map[string]int64
+	oldDownloadsSize    map[string]int64 // Old Downloads' 90-day size, never the whole folder's
 	overviewScanning    bool
 	overviewScanningSet map[string]*scanPublication // Track active measurements by identity
 	cachePublications   map[string]*scanPublication
@@ -276,8 +296,13 @@ type model struct {
 	liveScanningPaths   map[string]bool
 	liveEntryIndex      map[string]int
 	liveEntriesDirty    bool
+	liveScanStatusPath  string
+	liveScanStatus      string
 	autoSortLiveEntries bool
 	liveSortMode        liveSortMode
+	simulators          map[string]simulatorInfo
+	simulatorProbeID    uint64
+	simulatorCancel     context.CancelFunc
 }
 
 func (m model) inOverviewMode() bool {
@@ -315,26 +340,94 @@ func (m *model) hydrateOverviewEntries() {
 		m.overviewSizeCache = make(map[string]int64)
 	}
 	for i := range m.entries {
-		if size, ok := m.overviewSizeCache[m.entries[i].Path]; ok {
+		path := m.entries[i].Path
+		// Browsing Downloads puts the whole folder's size in overviewSizeCache,
+		// so the age-filtered size has a map of its own.
+		if isOldDownloadsOverviewPath(path) {
+			if size, ok := m.oldDownloadsSize[path]; ok {
+				m.entries[i].Size = size
+			}
+			continue
+		}
+		if size, ok := m.overviewSizeCache[path]; ok {
 			m.entries[i].Size = size
 			continue
 		}
-		if size, state, err := loadOverviewCachedMeasurement(m.entries[i].Path); err == nil {
+		if size, state, err := loadOverviewCachedMeasurement(path); err == nil {
 			m.entries[i].Size = size
 			m.entries[i].State = state
 			// The in-memory map holds sizes only, so it keeps complete ones.
 			if state == scanComplete {
-				m.overviewSizeCache[m.entries[i].Path] = size
+				m.overviewSizeCache[path] = size
 			}
 		}
 	}
 	m.totalSize = sumKnownEntrySizes(m.entries)
 	m.scanState = entryScanState(m.entries)
 	m.scanTransient = false
+	m.ensureVisibleOverviewSelection()
 }
 
 func (m *model) sortOverviewEntriesBySize() {
 	sortDirEntriesBySize(m.entries)
+	m.ensureVisibleOverviewSelection()
+}
+
+// ensureVisibleOverviewSelection moves overview selection onto a rendered row
+// when at least one non-hidden entry exists.
+func (m *model) ensureVisibleOverviewSelection() {
+	if !m.inOverviewMode() || len(m.entries) == 0 {
+		return
+	}
+	if m.selected >= 0 && m.selected < len(m.entries) && !m.entries[m.selected].hiddenWhenEmpty() {
+		return
+	}
+	for i := range m.entries {
+		if !m.entries[i].hiddenWhenEmpty() {
+			m.selected = i
+			return
+		}
+	}
+}
+
+func scrollMargin(viewport int) int {
+	return min(max(viewport, 0)/4, 4)
+}
+
+func adjustScrollOffset(offset, selected, count, viewport int) int {
+	if count <= 0 || viewport <= 0 {
+		return 0
+	}
+	maxOffset := max(count-viewport, 0)
+	offset = min(max(offset, 0), maxOffset)
+	margin := scrollMargin(viewport)
+	if top := selected - margin; offset > top {
+		offset = max(top, 0)
+	}
+	if bottom := selected - viewport + 1 + margin; offset < bottom {
+		offset = min(bottom, maxOffset)
+	}
+	return offset
+}
+
+func (m *model) moveEntrySelection(delta int) {
+	if len(m.entries) == 0 || (delta != -1 && delta != 1) {
+		return
+	}
+	// Only the overview hides empty rows; a directory listing renders every
+	// entry, zero-byte files included, so the cursor visits each one.
+	next := m.selected + delta
+	for m.inOverviewMode() && next >= 0 && next < len(m.entries) && m.entries[next].hiddenWhenEmpty() {
+		next += delta
+	}
+	if next < 0 || next >= len(m.entries) {
+		return
+	}
+	m.noteLiveCursorMove()
+	m.selected = next
+	if !m.inOverviewMode() {
+		m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), m.listViewport(false))
+	}
 }
 
 func (m *model) getScanProgress() (files, dirs, bytes int64) {
@@ -362,17 +455,11 @@ func (m *model) clampEntrySelection() {
 	if m.selected < 0 {
 		m.selected = 0
 	}
-	viewport := calculateViewport(m.height, false)
-	maxOffset := max(len(m.entries)-viewport, 0)
-	if m.offset > maxOffset {
-		m.offset = maxOffset
+	if m.inOverviewMode() {
+		m.offset = 0
+		return
 	}
-	if m.selected < m.offset {
-		m.offset = m.selected
-	}
-	if m.selected >= m.offset+viewport {
-		m.offset = m.selected - viewport + 1
-	}
+	m.offset = adjustScrollOffset(m.offset, m.selected, len(m.entries), m.listViewport(false))
 }
 
 func (m *model) clampLargeSelection() {
@@ -387,17 +474,7 @@ func (m *model) clampLargeSelection() {
 	if m.largeSelected < 0 {
 		m.largeSelected = 0
 	}
-	viewport := calculateViewport(m.height, true)
-	maxOffset := max(len(m.largeFiles)-viewport, 0)
-	if m.largeOffset > maxOffset {
-		m.largeOffset = maxOffset
-	}
-	if m.largeSelected < m.largeOffset {
-		m.largeOffset = m.largeSelected
-	}
-	if m.largeSelected >= m.largeOffset+viewport {
-		m.largeOffset = m.largeSelected - viewport + 1
-	}
+	m.largeOffset = adjustScrollOffset(m.largeOffset, m.largeSelected, len(m.largeFiles), m.listViewport(true))
 }
 
 // selectedPathSizes returns the sizes the view showed for paths, which is
@@ -491,16 +568,14 @@ func markRemovedOverviewRowsPending(entries []dirEntry, removedPaths []string) {
 
 func fileEntryName(f fileEntry) string { return f.Name }
 func fileEntryPath(f fileEntry) string { return f.Path }
-func dirEntryName(e dirEntry) string   { return e.Name }
 func dirEntryPath(e dirEntry) string   { return e.Path }
 
-// filterMatches reports whether an item with the given name and path matches a
-// case-insensitive substring query. Single source of truth for both the
-// Top-files and directory filters so their match semantics cannot drift.
-func filterMatches(name, path, query string) bool {
-	needle := strings.ToLower(query)
+// filterMatchesPrepared reports whether an item with the given name and path
+// matches a pre-lowercased substring query using a cached home prefix.
+// Single source of truth for both the Top-files and directory filters.
+func filterMatchesPrepared(name, path, needle, home string) bool {
 	return strings.Contains(strings.ToLower(name), needle) ||
-		strings.Contains(strings.ToLower(displayPath(path)), needle)
+		strings.Contains(strings.ToLower(displayPathWithHome(path, home)), needle)
 }
 
 // filterByQuery returns the items matching query, or the original slice
@@ -509,9 +584,11 @@ func filterByQuery[T any](all []T, query string, nameOf, pathOf func(T) string) 
 	if query == "" {
 		return all
 	}
-	out := make([]T, 0, len(all))
+	needle := strings.ToLower(query)
+	home := resolveDisplayHome()
+	out := make([]T, 0, min(len(all), 64))
 	for _, item := range all {
-		if filterMatches(nameOf(item), pathOf(item), query) {
+		if filterMatchesPrepared(nameOf(item), pathOf(item), needle, home) {
 			out = append(out, item)
 		}
 	}
@@ -550,7 +627,7 @@ func (m *model) resetLargeFilter() {
 // the current query. The directory view is the drill-down list (m.entries) in
 // non-overview mode.
 func (m *model) applyEntryFilter() {
-	m.entries = filterByQuery(m.entriesAll, m.entryFilter, dirEntryName, dirEntryPath)
+	m.entries = filterByQuery(m.entriesAll, m.entryFilter, m.entryDisplayName, dirEntryPath)
 	m.clampEntrySelection()
 }
 
@@ -561,5 +638,72 @@ func (m *model) resetEntryFilter() {
 	m.entryFiltering = false
 	if m.entriesAll != nil {
 		m.entries = m.entriesAll
+	}
+}
+
+// putCache stores a directory snapshot in the in-memory session cache and
+// evicts the least-recently-used unpinned entries when the cap is exceeded.
+func (m *model) putCache(path string, entry historyEntry) {
+	if path == "" {
+		return
+	}
+	if m.cache == nil {
+		m.cache = make(map[string]historyEntry)
+	}
+	m.cacheClock++
+	entry.lastAccess = m.cacheClock
+	m.cache[path] = entry
+	m.evictCacheIfNeeded()
+}
+
+// getCache returns a cached directory snapshot and updates its LRU recency.
+func (m *model) getCache(path string) (historyEntry, bool) {
+	if m.cache == nil {
+		return historyEntry{}, false
+	}
+	entry, ok := m.cache[path]
+	if !ok {
+		return historyEntry{}, false
+	}
+	m.cacheClock++
+	entry.lastAccess = m.cacheClock
+	m.cache[path] = entry
+	return entry, true
+}
+
+// evictCacheIfNeeded drops the least-recently-used non-pinned cache entries
+// until len(m.cache) <= maxInMemoryCacheEntries. The current directory and all
+// paths on the navigation history stack stay pinned.
+func (m *model) evictCacheIfNeeded() {
+	if len(m.cache) <= maxInMemoryCacheEntries {
+		return
+	}
+	pinned := make(map[string]struct{}, len(m.history)+1)
+	if m.path != "" {
+		pinned[m.path] = struct{}{}
+	}
+	for _, h := range m.history {
+		if h.Path != "" {
+			pinned[h.Path] = struct{}{}
+		}
+	}
+	for len(m.cache) > maxInMemoryCacheEntries {
+		var victim string
+		var oldest uint64
+		found := false
+		for path, entry := range m.cache {
+			if _, isPinned := pinned[path]; isPinned {
+				continue
+			}
+			if !found || entry.lastAccess < oldest || (entry.lastAccess == oldest && path < victim) {
+				victim = path
+				oldest = entry.lastAccess
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(m.cache, victim)
 	}
 }

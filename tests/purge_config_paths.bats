@@ -224,7 +224,7 @@ EOF
     run env HOME="$HOME" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
         source '$PROJECT_ROOT/bin/clean.sh'
         discover_project_cache_roots > /dev/null
-        load_quick_purge_hint_paths > /dev/null
+        probe_project_artifact_hints > /dev/null
         echo finished
     "
 
@@ -390,6 +390,35 @@ EOF
     fi
 }
 
+@test "mole_resolve_path_case_only takes only letter case from the disk" {
+    local fixture_home
+    # Upper case in the name, so the HOME-spelling check below always tests something.
+    fixture_home="$(cd "$BATS_TEST_TMPDIR" && pwd -P)/Case-Only"
+    mkdir -p "$fixture_home/code" "$fixture_home/work/projects"
+    ln -s "$fixture_home/work/projects" "$fixture_home/Dev"
+    if [[ ! -d "$fixture_home/Code" ]]; then
+        skip "volume is case-sensitive"
+    fi
+    local folded_home
+    folded_home=$(printf '%s' "$fixture_home" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+
+    run env HOME="$fixture_home" FOLDED_HOME="$folded_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/purge_shared.sh"
+# Letter case comes from the disk.
+[[ "$(mole_resolve_path_case_only "$HOME/Code")" == "$HOME/code" ]] || exit 11
+# A link keeps the spelling it was reached by, not its target.
+[[ "$(mole_resolve_path_case_only "$HOME/dev")" == "$HOME/dev" ]] || exit 12
+# A path that does not exist comes back unchanged.
+[[ "$(mole_resolve_path_case_only "$HOME/Missing")" == "$HOME/Missing" ]] || exit 13
+# The caller's spelling of HOME is kept, only the part below it is fixed.
+HOME="$FOLDED_HOME"
+[[ "$(mole_resolve_path_case_only "$HOME/Code")" == "$HOME/code" ]] || exit 14
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
 @test "incomplete discovery keeps completed roots without saving a partial scope" {
     mkdir -p "$HOME/discovery"
     run env HOME="$HOME/discovery" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash <<'EOF'
@@ -411,4 +440,96 @@ load_purge_config
 EOF
     [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"discovery was incomplete"* ]] || return 1
+}
+
+@test "discover_project_cache_roots fails closed on unreadable or broken purge_paths instead of scanning HOME" {
+    mkdir -p "$HOME/Projects/app" "$HOME/.config/mole"
+    touch "$HOME/Projects/app/package.json"
+    local config_file="$HOME/.config/mole/purge_paths"
+
+    # Case 1: broken symlink at purge_paths must return 0 roots, not HOME/Projects
+    ln -s "$HOME/does-not-exist" "$config_file"
+    run env HOME="$HOME" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        source '$PROJECT_ROOT/lib/clean/caches.sh'
+        discover_project_cache_roots
+    "
+    rm -f "$config_file"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -z "$output" ]] || { echo "expected empty output, got: $output"; return 1; }
+
+    # Case 2: mode-000 purge_paths must also return 0 roots
+    printf '%s\n' "$HOME/Projects" > "$config_file"
+    chmod 000 "$config_file"
+    if [[ -r "$config_file" ]]; then
+        chmod 600 "$config_file"
+        skip "requires a user that cannot read mode-000 files"
+    fi
+    run env HOME="$HOME" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        source '$PROJECT_ROOT/lib/clean/caches.sh'
+        discover_project_cache_roots
+    "
+    chmod 600 "$config_file"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -z "$output" ]] || { echo "expected empty output, got: $output"; return 1; }
+}
+
+@test "discover_project_cache_roots skips home-root sync folders and links into them" {
+    local home="$BATS_TEST_TMPDIR/sync-home"
+    local name
+    for name in Dropbox OneDrive "Google Drive" "坚果云" work; do
+        mkdir -p "$home/$name/app"
+        touch "$home/$name/app/package.json"
+    done
+    ln -s "$home/Dropbox" "$home/linked"
+
+    run env HOME="$home" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        source '$PROJECT_ROOT/lib/clean/caches.sh'
+        discover_project_cache_roots
+    "
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$home/work"* ]] || { echo "ordinary project folder missing: $output"; return 1; }
+    for name in Dropbox OneDrive "Google Drive" "坚果云" linked; do
+        [[ "$output" != *"$home/$name"* ]] || { echo "sync folder admitted: $name in $output"; return 1; }
+    done
+}
+
+@test "default purge and project-cache discovery exclude CloudStorage, Mobile Documents, and symlinks into them" {
+    local home="$BATS_TEST_TMPDIR/cloud-default-home"
+    mkdir -p \
+        "$home/Projects/local-app/node_modules" \
+        "$home/Library/CloudStorage/GoogleDrive-user/My Drive/cloud-app/node_modules" \
+        "$home/Library/Mobile Documents/com~apple~CloudDocs/icloud-app/node_modules"
+    touch \
+        "$home/Projects/local-app/package.json" \
+        "$home/Library/CloudStorage/GoogleDrive-user/My Drive/cloud-app/package.json" \
+        "$home/Library/Mobile Documents/com~apple~CloudDocs/icloud-app/package.json"
+    ln -s "$home/Library/CloudStorage/GoogleDrive-user/My Drive" "$home/drive-shortcut"
+    ln -s "$home/Library/Mobile Documents/com~apple~CloudDocs" "$home/icloud-shortcut"
+
+    run env HOME="$home" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        source '$PROJECT_ROOT/lib/clean/project.sh'
+        discover_project_dirs
+    "
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$home/Projects"* ]] || { echo "expected local Projects root: $output"; return 1; }
+    [[ "$output" != *"CloudStorage"* ]] || { echo "CloudStorage admitted in purge discovery: $output"; return 1; }
+    [[ "$output" != *"Mobile Documents"* ]] || { echo "Mobile Documents admitted in purge discovery: $output"; return 1; }
+    [[ "$output" != *"drive-shortcut"* ]] || { echo "CloudStorage symlink admitted in purge discovery: $output"; return 1; }
+    [[ "$output" != *"icloud-shortcut"* ]] || { echo "iCloud symlink admitted in purge discovery: $output"; return 1; }
+
+    run env HOME="$home" MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc -c "
+        source '$PROJECT_ROOT/lib/core/common.sh'
+        source '$PROJECT_ROOT/lib/clean/caches.sh'
+        discover_project_cache_roots
+    "
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$home/Projects"* ]] || { echo "expected local Projects root: $output"; return 1; }
+    [[ "$output" != *"CloudStorage"* ]] || { echo "CloudStorage admitted in cache discovery: $output"; return 1; }
+    [[ "$output" != *"Mobile Documents"* ]] || { echo "Mobile Documents admitted in cache discovery: $output"; return 1; }
+    [[ "$output" != *"drive-shortcut"* ]] || { echo "CloudStorage symlink admitted in cache discovery: $output"; return 1; }
+    [[ "$output" != *"icloud-shortcut"* ]] || { echo "iCloud symlink admitted in cache discovery: $output"; return 1; }
 }

@@ -62,7 +62,12 @@ readonly MOLE_PURGE_DEFAULT_SEARCH_PATHS=(
     "$HOME/Repos"
     "$HOME/Development"
     "$HOME/Developer"
-    "$HOME/Library/CloudStorage"
+    # File Provider roots (~/Library/CloudStorage) and iCloud Drive stay out of
+    # default discovery: provider trees materialize directory inodes while
+    # keeping inner files such as .git/index dataless, so automatic walks stall
+    # hydrating cloud metadata and risk cross-device cleanup. Users who want a
+    # cloud project scanned can still list it in ~/.config/mole/purge_paths,
+    # where [cloud] guards remain active.
     # AI agent worktree containers. These sit under dot directories, which
     # discover_project_dirs cannot reach: it globs "$HOME"/*/ and
     # is_project_container rejects any basename starting with a dot. Listing
@@ -200,6 +205,27 @@ mole_git_repo_root() {
     printf '%s\n' "$MOLE_GIT_REPO_ROOT"
 }
 
+# The developer directory xcode-select names, kept in
+# MOLE_GIT_SELECTED_DEVELOPER_DIR without a subshell, so a shell and the
+# subshells it starts afterwards ask once instead of once per Git probe.
+# Only an answer is kept; a timeout or failure is asked again next time.
+# Nothing is asked when Git is not Apple's shim or DEVELOPER_DIR already names
+# the tools. A caller that runs probes in subshells calls this first, so they
+# all reuse one answer. Returns 0, 2 when xcode-select failed, 124 at the
+# deadline, or a signal status.
+MOLE_GIT_SELECTED_DEVELOPER_DIR=""
+mole_git_selected_developer_dir() {
+    local deadline="${1:-}" probe_timeout="" git_bin="" answer="" probe_rc=0
+    [[ -z "$MOLE_GIT_SELECTED_DEVELOPER_DIR" && -z "${DEVELOPER_DIR:-}" ]] || return 0
+    git_bin=$(command -v git) || return 0
+    [[ "$git_bin" == /usr/bin/git || "$git_bin" -ef /usr/bin/git ]] || return 0
+    probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 124
+    answer=$(run_with_timeout "$probe_timeout" /usr/bin/xcode-select -p 2> /dev/null) || probe_rc=$?
+    [[ $probe_rc -le 128 ]] || return "$probe_rc"
+    [[ $probe_rc -eq 0 ]] || return 2
+    MOLE_GIT_SELECTED_DEVELOPER_DIR="$answer"
+}
+
 # Run a bounded `git ls-files` in a repository from directory $3. Inherited Git
 # routing and pathspec switches are ignored so the repository's own index
 # answers and fsmonitor hooks never run. Callers name a path with
@@ -212,16 +238,15 @@ mole_git_ls_files() {
     shift 3
     local probe_timeout=""
     probe_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_HINT_SCAN_SEC" "$deadline") || return 124
-    local git_bin developer_dir probe_rc=0
+    local git_bin developer_dir
     git_bin=$(command -v git) || return 2
     if [[ "$git_bin" == /usr/bin/git || "$git_bin" -ef /usr/bin/git ]]; then
         # The Apple shim opens the CLT installer when tools are absent. Resolve
         # the real binary without invoking either git or xcrun first.
         developer_dir="${DEVELOPER_DIR:-}"
         if [[ -z "$developer_dir" ]]; then
-            developer_dir=$(run_with_timeout "$probe_timeout" /usr/bin/xcode-select -p 2> /dev/null) || probe_rc=$?
-            [[ $probe_rc -le 128 ]] || return "$probe_rc"
-            [[ $probe_rc -eq 0 ]] || return 2
+            mole_git_selected_developer_dir "$deadline" || return $?
+            developer_dir="$MOLE_GIT_SELECTED_DEVELOPER_DIR"
         fi
         [[ "$developer_dir" != *.app ]] || developer_dir="$developer_dir/Contents/Developer"
         git_bin="$developer_dir/usr/bin/git"
@@ -266,6 +291,10 @@ mole_path_has_git_tracked_files() {
     repo=$(mole_git_repo_root "$path") || return 1
     local probe_rc=0
     mole_git_path_spec "$repo" "$path"
+    # Out here, not in the subshell below, so later probes reuse the answer.
+    mole_git_selected_developer_dir "$deadline" || probe_rc=$?
+    [[ $probe_rc -le 128 ]] || return "$probe_rc"
+    [[ $probe_rc -eq 0 ]] || return 2
     evidence=$(mole_git_ls_files "$repo" "$deadline" "$repo" -- "$MOLE_GIT_PATH_SPEC") || probe_rc=$?
     [[ $probe_rc -le 128 ]] || return "$probe_rc"
     [[ $probe_rc -eq 0 ]] || return 2
@@ -281,6 +310,25 @@ mole_dir_has_cachedir_tag() {
     local signature
     signature=$(LC_ALL=C dd bs=${#MOLE_CACHEDIR_TAG_SIGNATURE} count=1 < "$tag" 2> /dev/null || true)
     [[ "$signature" == "$MOLE_CACHEDIR_TAG_SIGNATURE" ]]
+}
+
+# A cache directory tag says "leave this out of backups", not "this can be
+# rebuilt": restic, borg and Kopia users tag a Downloads or VM folder with it.
+# So the tag proves build output only under a purge target name, or when the
+# tool that wrote it says so (Cargo for a custom target directory, SwiftPM for
+# a --scratch-path), as Mole Mac and Mole for Windows read it (2026-11-28).
+mole_cachedir_tag_proves_build_output() {
+    local dir="${1%/}"
+    local base="${dir##*/}"
+    local target
+    mole_dir_has_cachedir_tag "$dir" || return 1
+    for target in "${MOLE_PURGE_TARGETS[@]}"; do
+        [[ "$base" != "$target" ]] || return 0
+    done
+    # The writers put their name in the comment under the signature; a bounded
+    # read keeps a huge tag file from holding the scan.
+    LC_ALL=C /usr/bin/head -c 1024 "$dir/$MOLE_CACHEDIR_TAG_NAME" 2> /dev/null |
+        LC_ALL=C /usr/bin/grep -e 'created by cargo' -e 'Swift Package Manager' > /dev/null
 }
 
 mole_purge_quick_hint_target_names() {
@@ -322,8 +370,56 @@ mole_purge_resolve_path_case() {
     fi
 }
 
+# The on-disk letter case of a path, and nothing else. The default roots are
+# Mole's own spelling (~/Code, ~/dev), and an on-disk ~/code answers to ~/Code
+# on case-insensitive APFS, so cleaned paths and the operations log named a
+# folder the disk does not have. The physical path is used only when it differs
+# from the given one in ASCII letter case alone: a root reached through a link
+# keeps the spelling it was reached by rather than becoming the link target
+# (on a case-sensitive volume, a link to a sibling spelled in another case does
+# resolve to it). The caller's spelling of HOME is kept, so checks against
+# "$HOME/" still hold.
+mole_resolve_path_case_only() {
+    local path="$1" physical folded_path folded_physical
+    physical=$(mole_purge_resolve_path_case "$path")
+    mole_ascii_lowercase folded_path "$path"
+    mole_ascii_lowercase folded_physical "$physical"
+    if [[ "$folded_physical" != "$folded_path" ]]; then
+        printf '%s\n' "$path"
+        return 0
+    fi
+    # ASCII folding keeps the length, so the HOME prefix lines up character for
+    # character.
+    if [[ -n "${HOME:-}" && "$path" == "$HOME/"* ]]; then
+        physical="$HOME${physical:${#HOME}}"
+    fi
+    printf '%s\n' "$physical"
+}
+
+# Whether BSD find knows the dataless file flag (macOS 10.15 and later). The
+# answer is memoized per process. Report a timeout separately so a caller can
+# keep a target when support is unknown, and propagate signals.
+mole_find_knows_dataless() {
+    if [[ -z "${_MOLE_FIND_KNOWS_DATALESS:-}" ]]; then
+        local probe_rc=0
+        run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "${FIND_BSD:-/usr/bin/find}" / \
+            -maxdepth 0 -flags +dataless < /dev/null > /dev/null 2>&1 || probe_rc=$?
+        mole_rc_signal "$probe_rc" && return "$probe_rc"
+        if [[ $probe_rc -eq 0 ]]; then
+            _MOLE_FIND_KNOWS_DATALESS=yes
+        elif mole_rc_timeout "$probe_rc"; then
+            _MOLE_FIND_KNOWS_DATALESS="timeout"
+        else
+            _MOLE_FIND_KNOWS_DATALESS=no
+        fi
+    fi
+    [[ "$_MOLE_FIND_KNOWS_DATALESS" != timeout ]] || return 124
+    [[ "$_MOLE_FIND_KNOWS_DATALESS" == yes ]]
+}
+
 mole_purge_read_paths_config() {
     local config_file="${1:-$HOME/.config/mole/purge_paths}"
+    local path_mode="${2:-resolved}"
     [[ -f "$config_file" ]] || return 0
 
     local line
@@ -332,7 +428,10 @@ mole_purge_read_paths_config() {
         line="${line%"${line##*[![:space:]]}"}"
         [[ -z "$line" || "$line" =~ ^# ]] && continue
         line="${line/#\~/$HOME}"
-        line=$(mole_purge_resolve_path_case "$line")
+        # The read-only hint checks the dataless flag before entering a root.
+        if [[ "$path_mode" != literal ]]; then
+            line=$(mole_purge_resolve_path_case "$line")
+        fi
         printf '%s\n' "$line"
     done < "$config_file"
 }

@@ -10,7 +10,11 @@ if [[ -n "${MOLE_COMMON_LOADED:-}" ]]; then
 fi
 readonly MOLE_COMMON_LOADED=1
 
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+_MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 
 # Load core modules
 source "$_MOLE_CORE_DIR/base.sh"
@@ -47,22 +51,26 @@ mole_normalize_path() {
 # Return a stable identity for an existing path. Prefer dev+inode so aliased
 # paths on case-insensitive filesystems or symlinks collapse to one identity.
 mole_path_identity() {
-    local path="$1"
-    local normalized
-    normalized=$(mole_normalize_path "$path")
+    local normalized="$1" fs_id="" _path_identity
+    # Ordinary file paths already have their normalized spelling. Preserve the
+    # original command substitution for trailing slashes and literal newlines.
+    case "$normalized" in
+        */ | *$'\n') normalized=$(mole_normalize_path "$normalized") ;;
+    esac
 
-    if [[ -e "$normalized" || -L "$normalized" ]]; then
-        if command -v stat > /dev/null 2>&1; then
-            local fs_id=""
-            fs_id=$("$STAT_BSD" -L -f '%d:%i' "$normalized" 2> /dev/null || "$STAT_BSD" -f '%d:%i' "$normalized" 2> /dev/null || true)
-            if [[ "$fs_id" =~ ^[0-9]+:[0-9]+$ ]]; then
-                printf 'inode:%s\n' "$fs_id"
-                return 0
-            fi
+    _path_identity="path:$normalized"
+    if [[ -e "$normalized" || -L "$normalized" ]] && command -v stat > /dev/null 2>&1; then
+        fs_id=$("$STAT_BSD" -L -f '%d:%i' "$normalized" 2> /dev/null) ||
+            fs_id=$("$STAT_BSD" -f '%d:%i' "$normalized" 2> /dev/null || true)
+        if [[ "$fs_id" =~ ^[0-9]+:[0-9]+$ ]]; then
+            _path_identity="inode:$fs_id"
         fi
     fi
-
-    printf 'path:%s\n' "$normalized"
+    if [[ -n "${2:-}" ]]; then
+        printf -v "$2" '%s' "$_path_identity"
+    else
+        printf '%s\n' "$_path_identity"
+    fi
 }
 
 mole_identity_in_list() {
@@ -84,6 +92,8 @@ mole_identity_in_list() {
 # endpoint, 2 when the answer is unknown, and a signal status unchanged.
 mole_docker_endpoint_is_local() {
     command -v docker > /dev/null 2>&1 || return 1
+    # Asked on every call: a docker context use during the run must not leave
+    # a later prune trusting an earlier local answer.
     local host="" rc=0
     host=$(run_with_timeout "$MOLE_TIMEOUT_SHORT_QUERY_SEC" docker context inspect --format '{{.Endpoints.docker.Host}}' 2> /dev/null) || rc=$?
     if [[ $rc -ne 0 ]]; then
@@ -190,6 +200,25 @@ mole_print_release_highlights() {
     printf '  %s\n\n' "${GRAY}https://github.com/tw93/Mole/releases/tag/V${version}${NC}"
 }
 
+_mole_homebrew_update_abort() {
+    stop_inline_spinner 2> /dev/null
+    rm -f "$@" # SAFE: own mktemp scratch files
+    echo ""
+    exit 130
+}
+
+# Show why brew update failed and what to do next; brew upgrade then worked
+# from the formula data already on disk.
+_mole_print_brew_refresh_failure() {
+    local output="$1" status="$2"
+    if [[ -n "$output" ]]; then
+        printf '%s\n' "$output"
+    else
+        printf 'brew update exited with status %s\n' "$status"
+    fi
+    printf 'Fix what brew update reports, then run mo update again.\n'
+}
+
 # Update via Homebrew
 update_via_homebrew() {
     local current_version="$1"
@@ -198,7 +227,7 @@ update_via_homebrew() {
     temp_upgrade=$(mktemp_file "brew_upgrade")
 
     # Set up trap for interruption (Ctrl+C) with inline cleanup
-    trap 'stop_inline_spinner 2>/dev/null; rm -f "$temp_update" "$temp_upgrade"; echo ""; exit 130' INT TERM # SAFE: own mktemp scratch files
+    trap '_mole_homebrew_update_abort "$temp_update" "$temp_upgrade"' INT TERM
 
     # Update Homebrew
     if [[ -t 1 ]]; then
@@ -207,9 +236,13 @@ update_via_homebrew() {
         echo "Updating Homebrew..."
     fi
 
+    # Ctrl-C must stop brew at once. When the terminal was handed to brew, the
+    # shell sees no SIGINT, only brew's 130, so that status ends the run too.
     local brew_update_timeout=120
+    local update_status=0
     HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 \
-        run_with_timeout "$brew_update_timeout" brew update > "$temp_update" 2>&1 || true
+        run_with_interruptible_timeout "$brew_update_timeout" brew update > "$temp_update" 2>&1 || update_status=$?
+    [[ "$update_status" -ne 130 ]] || _mole_homebrew_update_abort "$temp_update" "$temp_upgrade"
 
     if [[ -t 1 ]]; then
         stop_inline_spinner
@@ -225,10 +258,17 @@ update_via_homebrew() {
     local brew_upgrade_timeout=120
     local upgrade_status=0
     HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 NONINTERACTIVE=1 \
-        run_with_timeout "$brew_upgrade_timeout" brew upgrade mole > "$temp_upgrade" 2>&1 || upgrade_status=$?
+        run_with_interruptible_timeout "$brew_upgrade_timeout" brew upgrade mole > "$temp_upgrade" 2>&1 || upgrade_status=$?
+    [[ "$upgrade_status" -ne 130 ]] || _mole_homebrew_update_abort "$temp_update" "$temp_upgrade"
 
-    local upgrade_output
+    local upgrade_output update_output=""
     upgrade_output=$(cat "$temp_upgrade")
+    # brew upgrade runs with HOMEBREW_NO_AUTO_UPDATE, so after a failed
+    # refresh it compares against the formula data already on disk and cannot
+    # tell whether a newer Mole was released.
+    if [[ "$update_status" -ne 0 ]]; then
+        update_output=$(cat "$temp_update" 2> /dev/null || true)
+    fi
 
     if [[ -t 1 ]]; then
         stop_inline_spinner
@@ -249,15 +289,22 @@ update_via_homebrew() {
             printf 'brew upgrade mole exited with status %s\n' "$upgrade_status" >&2
         fi
         return 1
-    elif echo "$upgrade_output" | grep -q "already installed"; then
+    elif grep -q "already installed" <<< "$upgrade_output"; then
         local installed_version
         installed_version=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
             run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew list --versions mole 2> /dev/null | awk '{print $2}')
         [[ -z "$installed_version" ]] && installed_version=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
             mo --version 2> /dev/null | awk '/Mole version/ {print $3; exit}' || true)
-        echo ""
-        echo -e "${GREEN}${ICON_SUCCESS}${NC} Already on latest version, ${installed_version:-$current_version}"
-        echo ""
+        # A failed refresh is reported but does not fail the update: brew
+        # update also exits non-zero when an unrelated tap cannot be fetched.
+        if [[ "$update_status" -ne 0 ]]; then
+            log_warning "Could not refresh Homebrew, so Mole could not check for a version newer than ${installed_version:-$current_version}"
+            _mole_print_brew_refresh_failure "$update_output" "$update_status"
+        else
+            echo ""
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Already on latest version, ${installed_version:-$current_version}"
+            echo ""
+        fi
     else
         echo "$upgrade_output" | grep -Ev "^(==>|Updating Homebrew|Warning:)" || true
         local new_version
@@ -266,7 +313,13 @@ update_via_homebrew() {
         [[ -z "$new_version" ]] && new_version=$(run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
             mo --version 2> /dev/null | awk '/Mole version/ {print $3; exit}' || true)
         echo ""
-        echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to latest version, ${new_version:-$current_version}"
+        if [[ "$update_status" -ne 0 ]]; then
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to ${new_version:-$current_version}"
+            log_warning "Could not refresh Homebrew, so this may not be the latest version"
+            _mole_print_brew_refresh_failure "$update_output" "$update_status"
+        else
+            echo -e "${GREEN}${ICON_SUCCESS}${NC} Updated to latest version, ${new_version:-$current_version}"
+        fi
         echo ""
         # Record the update before the network highlights fetch, so Ctrl-C
         # during that fetch cannot drop the row for a change already made.

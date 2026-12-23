@@ -205,7 +205,8 @@ perform_purge() {
                 current_path=$(cat "$stats_dir/purge_scanning" 2> /dev/null || echo "")
 
                 if [[ -n "$current_path" ]]; then
-                    local display_path="${current_path/#$HOME/~}"
+                    local display_path
+                    display_path=$(mole_tilde_path "$current_path")
                     display_path=$(compact_purge_scan_path "$display_path" "$max_path_len")
                     last_path="$display_path"
                 fi
@@ -234,6 +235,7 @@ perform_purge() {
         echo -e "${GLIMWELL_BADGE}${PURPLE_BOLD}Purge Project Artifacts${NC}" # glimwell: badge
     fi
 
+    local PURGE_SCAN_FAILURE_STATUS=1
     clean_project_artifacts
     local purge_outcome="${PURGE_RUN_OUTCOME:-scan_failed}"
 
@@ -242,12 +244,14 @@ perform_purge() {
     cleanup_monitor
 
     case "$purge_outcome" in
-        no_candidates) return 0 ;;
-        cancelled)
-            glimwell_note_cancel
+        no_candidates | cancelled | scan_failed)
+            # start_purge already wrote the start marker; without the end
+            # marker mo history lists this finished run as never ended.
+            log_operation_session_end "purge" 0 0
+            [[ "$purge_outcome" != "cancelled" ]] || glimwell_note_cancel # glimwell
+            [[ "$purge_outcome" != "scan_failed" ]] || return "$PURGE_SCAN_FAILURE_STATUS"
             return 0
             ;;
-        scan_failed) return 1 ;;
         completed | incomplete) ;;
         *)
             log_error "Unknown purge outcome: $purge_outcome"
@@ -285,9 +289,9 @@ perform_purge() {
         local freed_size_human
         freed_size_human=$(bytes_to_human_kb "$total_size_cleaned")
 
-        local summary_line="Estimated space freed: ${GREEN}${freed_size_human}${NC}"
+        local summary_line="Estimated space freed: $(colorize_human_size "$freed_size_human")"
         if [[ "${MOLE_DRY_RUN:-0}" == "1" ]]; then
-            summary_line="Would free approximately: ${GREEN}${freed_size_human}${NC}"
+            summary_line="Would free approximately: $(colorize_human_size "$freed_size_human")"
         fi
         if [[ ${PURGE_UNKNOWN_SIZE_COUNT:-0} -gt 0 ]]; then
             summary_line+=" + ${PURGE_UNKNOWN_SIZE_COUNT} unmeasured"

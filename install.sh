@@ -4,6 +4,9 @@
 # Supports update and edge installs.
 
 set -euo pipefail
+# An inherited SHELLOPTS=noclobber or BASH_ENV `set -C` would make `>` into a
+# file mktemp already created fail; turn noclobber off as lib/core/base.sh does.
+set +C
 
 # The installed entrypoint refuses to run as root, so a root install would
 # write every file and then fail its own verification probe with the wrong
@@ -251,8 +254,15 @@ run_install_probe_with_timeout() {
     # Stock macOS has no timeout utility, but it does ship Perl. Supervise the
     # probe from outside its process group so a shell wrapper and every child
     # holding inherited output descriptors are terminated at the deadline.
+    # The system perl first, as lib/core/timeout.sh does: a PATH perl can be a
+    # plenv, asdf or perlbrew shim that exits 127 with no version selected, and
+    # check_requirements then read the unstarted sw_vers probe as a failure.
     local perl_bin=""
-    perl_bin=$(command -v perl 2> /dev/null || true)
+    if [[ -x /usr/bin/perl ]]; then
+        perl_bin="/usr/bin/perl"
+    else
+        perl_bin=$(command -v perl 2> /dev/null || true)
+    fi
     [[ -n "$perl_bin" ]] || return 125
     # shellcheck disable=SC2016 # Perl source is intentionally single-quoted.
     "$perl_bin" -MPOSIX=:sys_wait_h,setpgid -MTime::HiRes=time,sleep -e '
@@ -323,8 +333,7 @@ install_lock_has_unsafe_ancestor() {
         INSTALL_LOCK_UNSAFE_ANCESTOR_REASON="unreadable"
         acl_listing=$(/bin/ls -lde "$probe" 2> /dev/null) || return 0
         INSTALL_LOCK_UNSAFE_ANCESTOR_REASON="acl"
-        if printf '%s\n' "$acl_listing" |
-            /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]'; then
+        if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:.*[[:space:]]allow[[:space:]]' <<< "$acl_listing"; then
             return 0
         fi
         [[ "$probe" == "/" ]] && break
@@ -404,7 +413,7 @@ install_lock_prepare_dir() {
     # Once this succeeds, only the expected owner can mutate directory entries.
     install_lock_command "$use_sudo" /bin/chmod -N "$lock_dir" 2> /dev/null || return 1
     acl_listing=$(install_lock_command "$use_sudo" /bin/ls -lde "$lock_dir" 2> /dev/null) || return 1
-    if printf '%s\n' "$acl_listing" | /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:'; then
+    if /usr/bin/grep -Eq '^[[:space:]]+[0-9]+:' <<< "$acl_listing"; then
         return 1
     fi
     owner_uid=$(install_lock_command "$use_sudo" /usr/bin/stat -f%u "$lock_dir" 2> /dev/null || true)
@@ -1091,7 +1100,7 @@ write_install_channel_metadata() {
         if [[ -n "$install_receipt" ]]; then
             printf 'INSTALL_RECEIPT=%s\n' "$install_receipt"
         fi
-    } > "$tmp_file" || {
+    } >| "$tmp_file" || {
         rm -f "$tmp_file" 2> /dev/null || true
         return 1
     }
@@ -1236,13 +1245,16 @@ check_requirements() {
         local is_homebrew_binary=false
 
         if [[ -n "$mole_path" && -L "$mole_path" ]]; then
-            if readlink "$mole_path" | grep -q "Cellar/mole"; then
+            if grep -q "Cellar/mole" < <(readlink "$mole_path"); then
                 is_homebrew_binary=true
             fi
         fi
 
         if [[ "$is_homebrew_binary" == "true" ]]; then
-            if [[ "$ACTION" == "update" ]]; then
+            # Updating or reinstalling a manual copy whose directory already
+            # holds the launcher pinned to CONFIG_DIR targets that copy, not
+            # the Homebrew keg earlier in PATH.
+            if [[ "$ACTION" == "update" ]] || install_dir_holds_this_launcher; then
                 return 0
             fi
 
@@ -1275,6 +1287,11 @@ check_requirements() {
 }
 
 create_directories() {
+    if [[ -L "$CONFIG_DIR/bin" || -L "$CONFIG_DIR/lib" ]]; then
+        log_error "Refusing to install into symlinked config subdirectory under $CONFIG_DIR"
+        exit 1
+    fi
+
     if [[ ! -d "$INSTALL_DIR" ]]; then
         maybe_sudo mkdir -p "$INSTALL_DIR"
     fi
@@ -1519,6 +1536,32 @@ install_files() {
         fi
     fi
 
+    # Refuse symlinked destinations before copying anything so cp/chmod cannot
+    # follow a symlink out of $CONFIG_DIR or leave a half-updated install.
+    if [[ -L "$CONFIG_DIR/bin" ]]; then
+        log_error "Refusing to install Mole scripts into symlinked directory: $CONFIG_DIR/bin"
+        return 1
+    fi
+    if [[ -L "$CONFIG_DIR/lib" ]]; then
+        log_error "Refusing to install Mole libraries into symlinked directory: $CONFIG_DIR/lib"
+        return 1
+    fi
+    if [[ "$config_dir_abs" != "$source_dir_abs" ]]; then
+        local config_meta
+        for config_meta in README.md LICENSE install.sh appfiles.json; do
+            if [[ -f "$SOURCE_DIR/$config_meta" ]]; then
+                if [[ -L "$CONFIG_DIR/$config_meta" ]]; then
+                    log_error "Refusing to overwrite symlink in config directory: $CONFIG_DIR/$config_meta"
+                    return 1
+                fi
+                if [[ -d "$CONFIG_DIR/$config_meta" ]]; then
+                    log_error "Refusing to install file over directory in config directory: $CONFIG_DIR/$config_meta"
+                    return 1
+                fi
+            fi
+        done
+    fi
+
     # Copy the modules before the launcher is replaced. A refused copy then
     # returns while the old launcher is still in place and pinned to this
     # config directory, so `mo` keeps working and the retry can run. Copying
@@ -1529,17 +1572,23 @@ install_files() {
         local config_bin_abs="$(cd "$CONFIG_DIR/bin" && pwd)"
         if [[ "$source_bin_abs" != "$config_bin_abs" ]]; then
             local -a bin_files=("$SOURCE_DIR/bin"/*)
-            if [[ -e "${bin_files[0]}" ]]; then
+            if [[ ${#bin_files[@]} -gt 0 && -e "${bin_files[0]}" ]]; then
                 # -f replaces a read-only file in a writable directory; a
                 # directory an earlier sudo install left root-owned still
                 # refuses, and without this check the update reported success
                 # beside the stale files.
-                if ! cp -rf "${bin_files[@]}" "$CONFIG_DIR/bin/"; then
+                if ! cp -Rf "${bin_files[@]}" "$CONFIG_DIR/bin/"; then
                     report_config_copy_failure "$CONFIG_DIR/bin"
                     return 1
                 fi
-                for file in "$CONFIG_DIR/bin/"*; do
-                    [[ -e "$file" ]] && chmod +x "$file"
+                # Scope +x to Mole's copied files only: a custom --config root
+                # such as ~/.local shares bin/ with other tools and symlinks.
+                local bin_src bin_target
+                for bin_src in "${bin_files[@]}"; do
+                    bin_target="$CONFIG_DIR/bin/${bin_src##*/}"
+                    if [[ -f "$bin_target" && ! -L "$bin_target" ]]; then
+                        chmod +x "$bin_target" || return 1
+                    fi
                 done
             fi
         fi
@@ -1550,8 +1599,8 @@ install_files() {
         local config_lib_abs="$(cd "$CONFIG_DIR/lib" && pwd)"
         if [[ "$source_lib_abs" != "$config_lib_abs" ]]; then
             local -a lib_files=("$SOURCE_DIR/lib"/*)
-            if [[ -e "${lib_files[0]}" ]]; then
-                if ! cp -rf "${lib_files[@]}" "$CONFIG_DIR/lib/"; then
+            if [[ ${#lib_files[@]} -gt 0 && -e "${lib_files[0]}" ]]; then
+                if ! cp -Rf "${lib_files[@]}" "$CONFIG_DIR/lib/"; then
                     report_config_copy_failure "$CONFIG_DIR/lib"
                     return 1
                 fi
@@ -1580,15 +1629,26 @@ install_files() {
     fi
 
     if [[ "$config_dir_abs" != "$source_dir_abs" ]]; then
-        for file in README.md LICENSE install.sh; do
+        for file in README.md LICENSE install.sh appfiles.json; do
             if [[ -f "$SOURCE_DIR/$file" ]]; then
-                cp -f "$SOURCE_DIR/$file" "$CONFIG_DIR/"
+                if [[ -L "$CONFIG_DIR/$file" ]]; then
+                    log_error "Refusing to overwrite symlink in config directory: $CONFIG_DIR/$file"
+                    return 1
+                fi
+                if [[ -d "$CONFIG_DIR/$file" ]]; then
+                    log_error "Refusing to install file over directory in config directory: $CONFIG_DIR/$file"
+                    return 1
+                fi
+                if ! cp -f "$SOURCE_DIR/$file" "$CONFIG_DIR/$file"; then
+                    report_config_copy_failure "$CONFIG_DIR"
+                    return 1
+                fi
             fi
         done
     fi
 
-    if [[ -f "$CONFIG_DIR/install.sh" ]]; then
-        chmod +x "$CONFIG_DIR/install.sh"
+    if [[ -f "$SOURCE_DIR/install.sh" && -f "$CONFIG_DIR/install.sh" && ! -L "$CONFIG_DIR/install.sh" ]]; then
+        chmod +x "$CONFIG_DIR/install.sh" || return 1
     fi
 
     if [[ "$source_dir_abs" != "$install_dir_abs" ]]; then
@@ -1600,7 +1660,7 @@ install_files() {
         # in a UTF-8 locale it leaves lead bytes raw and escapes only some
         # continuation bytes, so the pinned line is not valid UTF-8.
         local config_word config_replacement
-        # shellcheck disable=SC2031 # each command substitution sets its own C locale
+        # shellcheck disable=SC2030,SC2031 # each command substitution sets its own C locale
         config_word=$(
             export LC_ALL=C
             printf '%q' "$config_dir_abs"
@@ -1753,6 +1813,70 @@ homebrew_owns_mole() {
     return 1
 }
 
+# Whether INSTALL_DIR holds the genuine Mole launcher this run would write:
+# install_files pins its `SCRIPT_DIR=` line to CONFIG_DIR, serialized as below,
+# and `mo update` passes the running copy's directory and config as --prefix
+# and --config. Require Mole's launcher markers alongside the exact pin so an
+# unrelated `mole` script with a matching `SCRIPT_DIR=` line is refused, reject
+# any target or config whose physical path sits inside a Homebrew keg, and leave
+# symlinked launchers alone because install_files would replace the link itself.
+# The file is read byte-wise under LC_ALL=C, never run.
+install_dir_holds_this_launcher() {
+    local launcher="$INSTALL_DIR/mole" install_dir_phys config_dir_abs config_dir_phys config_word
+    [[ -f "$launcher" && ! -L "$launcher" ]] || return 1
+    install_dir_phys=$(cd -P "$INSTALL_DIR" 2> /dev/null && pwd) || return 1
+    config_dir_abs=$(cd "$CONFIG_DIR" 2> /dev/null && pwd) || return 1
+    config_dir_phys=$(cd -P "$CONFIG_DIR" 2> /dev/null && pwd) || return 1
+
+    case "$install_dir_phys" in
+        */Cellar/mole | */Cellar/mole/*) return 1 ;;
+    esac
+    case "$config_dir_phys" in
+        */Cellar/mole | */Cellar/mole/*) return 1 ;;
+    esac
+
+    local -a brew_prefixes=("${HOMEBREW_PREFIX:-}" /opt/homebrew /usr/local)
+    local brew_bin=""
+    brew_bin=$(command -v brew 2> /dev/null || true)
+    if [[ -n "$brew_bin" ]]; then
+        brew_prefixes+=("$(dirname "$(dirname "$brew_bin")")")
+    fi
+    local brew_prefix keg_phys
+    for brew_prefix in "${brew_prefixes[@]}"; do
+        [[ -n "$brew_prefix" && -d "$brew_prefix/Cellar/mole" ]] || continue
+        keg_phys=$(cd -P "$brew_prefix/Cellar/mole" 2> /dev/null && pwd) || continue
+        if [[ "$install_dir_phys" == "$keg_phys" || "$install_dir_phys" == "$keg_phys"/* ||
+            "$config_dir_phys" == "$keg_phys" || "$config_dir_phys" == "$keg_phys"/* ]]; then
+            return 1
+        fi
+    done
+
+    # shellcheck disable=SC2031 # each command substitution sets its own C locale
+    config_word=$(
+        export LC_ALL=C
+        printf '%q' "$config_dir_abs"
+    )
+    # Older installers wrote SCRIPT_DIR="$config_dir_abs" verbatim; accept that
+    # legacy form only when the path needs no double-quote escaping.
+    local expected_quoted=""
+    case "$config_dir_abs" in
+        *'"'* | *\\* | *'$'* | *'`'*) ;;
+        *) expected_quoted="SCRIPT_DIR=\"$config_dir_abs\"" ;;
+    esac
+    MOLE_EXPECTED_SCRIPT_DIR="SCRIPT_DIR=$config_word" \
+        MOLE_EXPECTED_SCRIPT_DIR_QUOTED="$expected_quoted" \
+        LC_ALL=C /usr/bin/awk '
+        NR == 1 { bash = ($0 == "#!/bin/bash") }
+        $0 == "# Mole - Main CLI entrypoint." || $0 == "# Mole - Main Entry Point" { main = 1 }
+        $0 == ENVIRON["MOLE_EXPECTED_SCRIPT_DIR"] ||
+            (ENVIRON["MOLE_EXPECTED_SCRIPT_DIR_QUOTED"] != "" && $0 == ENVIRON["MOLE_EXPECTED_SCRIPT_DIR_QUOTED"]) { pinned = 1 }
+        /^VERSION=/ { version = 1 }
+        $0 == "source \"$SCRIPT_DIR/lib/core/common.sh\"" || $0 == "source \"$SCRIPT_DIR/lib/common.sh\"" { library = 1 }
+        NR >= 256 { exit }
+        END { exit !(bash && main && pinned && version && library) }
+    ' "$launcher" 2> /dev/null
+}
+
 # Main install/update flows
 perform_install() {
     check_requirements
@@ -1800,7 +1924,9 @@ perform_install() {
 perform_update() {
     check_requirements
 
-    if homebrew_owns_mole; then
+    # A keg beside the manual copy being updated is not this run's install:
+    # update the manual copy and leave brew out of it.
+    if homebrew_owns_mole && ! install_dir_holds_this_launcher; then
         if [[ "$EUID" -eq 0 ]]; then
             log_error "Run the Homebrew update without sudo."
             return 1

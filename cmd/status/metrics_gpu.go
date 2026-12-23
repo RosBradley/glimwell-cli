@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,11 +26,67 @@ var (
 	gpuIdleResidencyRe   = regexp.MustCompile(`GPU idle residency:\s+([\d.]+)%`)
 )
 
-func (c *Collector) collectGPU(now time.Time) ([]GPUStatus, error) {
+type displaysProfilerReader struct {
+	dataTypes []string
+	once      sync.Once
+	out       string
+	sections  map[string]json.RawMessage
+	err       error
+}
+
+func (r *displaysProfilerReader) read() (string, error) {
+	r.once.Do(func() {
+		if !commandExists("system_profiler") {
+			r.err = errors.New("system_profiler unavailable")
+			return
+		}
+		args := make([]string, 0, len(r.dataTypes)+1)
+		args = append(args, "-json")
+		if len(r.dataTypes) > 0 {
+			args = append(args, r.dataTypes...)
+		} else {
+			args = append(args, "SPDisplaysDataType")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), systemProfilerTimeout)
+		defer cancel()
+		r.out, r.err = runCmd(ctx, "system_profiler", args...)
+		if r.err == nil && r.out != "" {
+			var parsed map[string]json.RawMessage
+			if json.Unmarshal([]byte(r.out), &parsed) == nil {
+				r.sections = parsed
+			}
+		}
+	})
+	return r.out, r.err
+}
+
+func (r *displaysProfilerReader) sectionRaw(key string) (json.RawMessage, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if _, err := r.read(); err != nil {
+		return nil, false
+	}
+	raw, ok := r.sections[key]
+	if !ok || len(raw) == 0 {
+		return nil, false
+	}
+	return raw, true
+}
+
+func (r *displaysProfilerReader) sectionJSON(key string) (string, bool) {
+	raw, ok := r.sectionRaw(key)
+	if !ok {
+		return "", false
+	}
+	return `{"` + key + `":` + string(raw) + `}`, true
+}
+
+func (c *Collector) collectGPUWith(now time.Time, dp *displaysProfilerReader) ([]GPUStatus, error) {
 	if runtime.GOOS == "darwin" {
 		// Static GPU info (cached 10 min).
 		if len(c.cachedGPU) == 0 || c.lastGPUAt.IsZero() || now.Sub(c.lastGPUAt) >= macGPUInfoTTL {
-			if gpus, err := readMacGPUInfo(); err == nil && len(gpus) > 0 {
+			if gpus, err := readMacGPUInfoWith(dp); err == nil && len(gpus) > 0 {
 				c.cachedGPU = gpus
 				c.lastGPUAt = now
 			}
@@ -91,15 +149,19 @@ func (c *Collector) collectGPU(now time.Time) ([]GPUStatus, error) {
 	return gpus, nil
 }
 
-func readMacGPUInfo() ([]GPUStatus, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), systemProfilerTimeout)
-	defer cancel()
-
-	if !commandExists("system_profiler") {
-		return nil, errors.New("system_profiler unavailable")
+func readMacGPUInfoWith(dp *displaysProfilerReader) ([]GPUStatus, error) {
+	var out string
+	var err error
+	if dp != nil {
+		out, err = dp.read()
+	} else {
+		if !commandExists("system_profiler") {
+			return nil, errors.New("system_profiler unavailable")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), systemProfilerTimeout)
+		defer cancel()
+		out, err = runCmd(ctx, "system_profiler", "-json", "SPDisplaysDataType")
 	}
-
-	out, err := runCmd(ctx, "system_profiler", "-json", "SPDisplaysDataType")
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +231,10 @@ func (c *Collector) getMacGPUUsage(now time.Time) float64 {
 
 // getMacGPUUsage reads GPU active residency from powermetrics.
 func getMacGPUUsage() float64 {
+	// powermetrics requires root privileges; avoid spawning a doomed subprocess.
+	if os.Geteuid() != 0 {
+		return -1
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), powermetricsTimeout)
 	defer cancel()
 

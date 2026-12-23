@@ -1458,6 +1458,7 @@ verdict same_id_any_case com.Foo.Bar COM.FOO.BAR /A/Foo.app /A/Other.app
 verdict channel_name_any_case com.a.x com.b.y "/A/Zed Nightly.app" /A/ZED.app
 verdict suffix_strip_is_case_sensitive com.a.x com.b.y "/A/Zed nightly.app" /A/Zed.app
 verdict unrelated com.a.x com.b.y /A/Alpha.app /A/Beta.app
+verdict release_number_name com.a.x com.b.y "/A/Alfred 4.app" "/A/Alfred 5.app"
 verdict one_letter_names com.a.x com.b.y /A/X.app /A/x.app
 rc=0
 uninstall_live_bundle_has_other_install com.example.selected "$selected" || rc=$?
@@ -1481,6 +1482,7 @@ EOF
     [[ "$output" == *"channel_name_any_case=shared"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"suffix_strip_is_case_sensitive=open"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"unrelated=open"* && "$output" == *"one_letter_names=open"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"release_number_name=shared"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"scan_rc=1"* && "$output" == *"rows_rc=1"* && "$output" == *"names=[]"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"scan_with_sibling_rc=0"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"tr_execs=0"* ]] || { echo "$output"; return 1; }
@@ -1624,6 +1626,24 @@ printf 'NATIVE_SIBLING_RC=%s\n' "$rc"
 [[ $rc -eq 0 ]] || exit 1
 EOF
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "uninstall inventory leaves out the apps of another macOS installation (#2139)" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/uninstall.sh"
+volumes="$HOME/volumes"
+_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT="$volumes"
+mkdir -p "$volumes/Apps Disk/Applications" \
+    "$volumes/Sequoia/Applications" "$volumes/Sequoia/System/Library/CoreServices" \
+    "$volumes/Sequoia - Data/Applications" "$volumes/Sequoia - Data/private/var/db/dslocal"
+: > "$volumes/Sequoia/System/Library/CoreServices/SystemVersion.plist"
+dirs=$(uninstall_print_app_search_dirs)
+printf '%s\n' "$dirs"
+printf '%s\n' "$dirs" | grep -Fx "$volumes/Apps Disk/Applications" > /dev/null || exit 1
+if printf '%s\n' "$dirs" | grep -F "$volumes/Sequoia" > /dev/null; then exit 1; fi
+EOF
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "PlayCover inventory reads flat bundle metadata and invalidates its cache (#1715)" {
@@ -2020,4 +2040,157 @@ export MOLE_HAS_FDA=1
 grep -qF "$APP" "$HOME/playcover-du.log" || exit 4
 EOF
 	[ "$status" -eq 0 ] || { printf 'exit %s\n%s\n' "$status" "$output"; return 1; }
+}
+
+@test "embedded bundle ids include a helper app under Contents/Preferences (#2027)" {
+	app="$HOME/Applications/Alfred 4.app"
+	helper="$app/Contents/Preferences/Alfred Preferences.app/Contents"
+	mkdir -p "$helper"
+	cat > "$helper/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.runningwithcrayons.Alfred-Preferences</string>
+</dict>
+</plist>
+PLIST
+
+	result="$(
+		HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+_mole_uninstall_embedded_bundle_ids "$HOME/Applications/Alfred 4.app" com.runningwithcrayons.Alfred
+SCRIPT
+	)"
+
+	[[ "$result" == *"com.runningwithcrayons.Alfred-Preferences"* ]]
+}
+
+@test "uninstall warns about a driver extension left behind, not only a system extension (#2131)" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+root=$(mktemp -d "$HOME/system-extensions.XXXXXX")
+mkdir -p "$root/1111/com.logi.ghub.hidfilter.dext" "$root/2222/com.logi.ghub.audiooverride.dext" \
+    "$root/3333/com.example.camera.extension.systemextension" "$root/4444/com.logi.ghubx.hidfilter.dext"
+_uninstall_leaves_system_extension com.logi.ghub "$root" || { echo "dext missed"; exit 1; }
+_uninstall_leaves_system_extension com.example.camera "$root" || { echo "systemextension missed"; exit 1; }
+# A longer id is another product, and a name is not a bundle id.
+! _uninstall_leaves_system_extension com.logi.ghu "$root" || { echo "prefix matched"; exit 1; }
+! _uninstall_leaves_system_extension com.other.app "$root" || { echo "unrelated matched"; exit 1; }
+! _uninstall_leaves_system_extension ghub "$root" || { echo "bare name matched"; exit 1; }
+rm -rf "$root/1111" "$root/2222"
+! _uninstall_leaves_system_extension com.logi.ghub "$root" || { echo "ghubx counted as ghub"; exit 1; }
+! _uninstall_leaves_system_extension com.logi.ghub "$root/missing" || { echo "missing root matched"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "Finder alias probe lists an alias pointing into the outgoing bundle and marks it disposable" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+source "$PROJECT_ROOT/lib/uninstall/review.sh"
+
+sys_apps="$HOME/TestApps"
+mkdir -p "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$sys_apps/OtherApp.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_out="$sys_apps/OtherAlias.app"
+alias_self="$sys_apps/SelfAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$sys_apps/DoubaoWork.app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" "$sys_apps/OtherApp.app" "$alias_out" "$sys_apps/DoubaoWork.app" "$alias_self" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    function makeAlias(target, dest) {
+        var data = $.NSURL.fileURLWithPath(target).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(dest), 0, $());
+    }
+    makeAlias(argv[0], argv[1]);
+    makeAlias(argv[2], argv[3]);
+    makeAlias(argv[4], argv[5]);
+}
+JXA
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(_mole_find_app_finder_aliases "$sys_apps/DoubaoWork.app")
+[[ "$found" == "$alias_in" ]] || { echo "unexpected aliases: $found"; exit 1; }
+_uninstall_disposable_leftover "$alias_in" || { echo "alias not classified disposable"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "find_app_files takes an alias into the bundle and keeps aliases resolved or stored outside it" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 /bin/bash --noprofile --norc << 'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/app_protection.sh"
+
+sys_apps="$HOME/TestApps"
+app="$sys_apps/DoubaoWork.app"
+mkdir -p "$app/Contents/Helpers/DoubaoBrowser.app" "$app/Contents/Helpers/Moved.app" "$HOME/Outside"
+ln -s "$app/Contents/Helpers/DoubaoBrowser.app" "$HOME/Outside/link.app"
+alias_in="$sys_apps/DoubaoBrowserAlias.app"
+alias_moved="$sys_apps/MovedAlias.app"
+alias_link="$sys_apps/LinkAlias.app"
+
+/usr/bin/osascript -l JavaScript - "$app/Contents/Helpers/DoubaoBrowser.app" "$alias_in" \
+    "$app/Contents/Helpers/Moved.app" "$alias_moved" "$HOME/Outside/link.app" "$alias_link" << 'JXA'
+ObjC.import("Foundation");
+function run(argv) {
+    for (var i = 0; i < argv.length; i += 2) {
+        var data = $.NSURL.fileURLWithPath(argv[i]).bookmarkDataWithOptionsIncludingResourceValuesForKeysRelativeToURLError(1024, $(), $(), $());
+        $.NSURL.writeBookmarkDataToURLOptionsError(data, $.NSURL.fileURLWithPath(argv[i + 1]), 0, $());
+    }
+}
+JXA
+# The app's helper moved out of the bundle and still exists: its alias stays.
+mv "$app/Contents/Helpers/Moved.app" "$HOME/Outside/Moved.app"
+
+export MOLE_UNINSTALL_SYSTEM_APPS_DIR="$sys_apps"
+found=$(find_app_files com.example.doubaowork DoubaoWork "$app")
+[[ "$found" == *"$alias_in"* ]] || { echo "alias into the bundle missing: $found"; exit 1; }
+[[ "$found" != *"$alias_moved"* ]] || { echo "alias whose target moved out was taken: $found"; exit 1; }
+[[ "$found" != *"$alias_link"* ]] || { echo "alias stored outside the bundle was resolved: $found"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "find_vendor_nested_app_paths normalizes spaces and hyphens in vendor folder names (#2603)" {
+    mkdir -p "$HOME/Library/Application Support/Citro Labs/ego lite"
+    mkdir -p "$HOME/Library/Application Support/Citro Labs/Other Tool"
+    mkdir -p "$HOME/Library/Application Support/Citro-Labs/ego-lite"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+find_vendor_nested_app_paths "com.citrolabs.ego.lite" "ego lite" "$HOME/Library/Application Support"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$HOME/Library/Application Support/Citro Labs/ego lite"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"$HOME/Library/Application Support/Citro-Labs/ego-lite"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Other Tool"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a domain-only vendor folder match never takes another product by the bundle id's last word" {
+    mkdir -p "$HOME/Library/Caches/Acme/Acme Writer" \
+        "$HOME/Library/Caches/Acme/Studio" \
+        "$HOME/Library/Caches/Acme/Studio Renders" \
+        "$HOME/Library/Caches/Writer/Studio"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+find_vendor_nested_app_paths "com.acme.writer.studio" "Acme Writer" "$HOME/Library/Caches"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"$HOME/Library/Caches/Acme/Acme Writer"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"$HOME/Library/Caches/Writer/Studio"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"/Acme/Studio"* ]] || { echo "$output"; return 1; }
 }

@@ -81,6 +81,24 @@ func TestHumanizeBytes(t *testing.T) {
 	}
 }
 
+func TestScanSummaryZeroMeasurement(t *testing.T) {
+	// A partial scan with no measured bytes cannot establish an empty directory.
+	for _, tc := range []struct {
+		state scanState
+		size  int64
+		want  string
+	}{
+		{scanComplete, 0, "Scanned 0 B"},
+		{scanPartial, 0, "Partial scan · unknown"},
+		{scanUnavailable, 0, "Partial scan · unknown"},
+		{scanPartial, 1, "Partial scan · 1 B+"},
+	} {
+		if got := scanSummary(tc.size, tc.state); got != tc.want {
+			t.Errorf("scanSummary(%d, %v) = %q, want %q", tc.size, tc.state, got, tc.want)
+		}
+	}
+}
+
 func TestFormatNumber(t *testing.T) {
 	tests := []struct {
 		input int64
@@ -155,7 +173,7 @@ func TestColoredProgressBarKeepsFixedWidth(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := coloredProgressBar(tt.value, tt.maxValue, tt.percent)
+			got := coloredProgressBar(tt.value, tt.maxValue, tt.percent, barWidth)
 			if width := lipgloss.Width(got); width != barWidth {
 				t.Fatalf("progress bar width = %d, want %d for %q", width, barWidth, got)
 			}
@@ -200,7 +218,7 @@ func TestColoredProgressBarSurvivesExtremeSizes(t *testing.T) {
 	}
 	for _, size := range sizes {
 		for _, pair := range [][2]int64{{size, size}, {1, size}, {size, 1}} {
-			got := coloredProgressBar(pair[0], pair[1], 50)
+			got := coloredProgressBar(pair[0], pair[1], 50, barWidth)
 			if width := lipgloss.Width(got); width != barWidth {
 				t.Fatalf("value=%d max=%d width=%d, want %d", pair[0], pair[1], width, barWidth)
 			}
@@ -340,7 +358,7 @@ func TestViewHeaderKeepsSiblingOfHomeUnabbreviated(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	m := newModel(sibling, false)
-	for line := range strings.SplitSeq(m.View(), "\n") {
+	for line := range strings.SplitSeq(m.View().Content, "\n") {
 		if strings.Contains(line, "Analyze Disk") {
 			if !strings.Contains(line, sibling) {
 				t.Fatalf("header should show %s, got %q", sibling, line)
@@ -384,8 +402,8 @@ func TestCalculateNameWidth(t *testing.T) {
 		{80, 19, 60},  // 80 - 61 = 19
 		{120, 59, 60}, // 120 - 61 = 59
 		{200, 60, 60}, // Capped at 60
-		{70, 24, 60},  // Below minimum, use 24
-		{50, 24, 60},  // Very small, use minimum
+		{70, 24, 60},  // Shrinks bar before the name column
+		{50, 13, 13},  // Bar disappears before names lose their remaining space
 	}
 
 	for _, tt := range tests {
@@ -466,6 +484,7 @@ func TestTruncateMiddleNeverExceedsTheColumnBudget(t *testing.T) {
 		"资料备份资料备份资料备份资料备份",
 		"abc资料备份def资料备份ghi资料",
 		"report-2023-final-version-archive.tar.gz",
+		"00\xe500\xe600000\xbb\xbd000000000",
 	}
 	for _, name := range names {
 		for budget := 1; budget <= 24; budget++ {
@@ -474,4 +493,75 @@ func TestTruncateMiddleNeverExceedsTheColumnBudget(t *testing.T) {
 			}
 		}
 	}
+}
+
+func FuzzTruncateMiddle(f *testing.F) {
+	f.Add("hello-world-long-filename.tar.gz", 12)
+	f.Add("🇯🇵🇯🇵🇯🇵🇯🇵🇯🇵🇯🇵🇯🇵🇯🇵", 11)
+	f.Add("资料备份资料备份资料备份", 10)
+	f.Add("Cafe\u0301👨‍👩‍👧‍👦abc", 5)
+	f.Add("\x1b[31mcolored\x1b[0m-name", 10)
+	f.Add("00\xe500\xe600000\xbb\xbd000000000", 14)
+	f.Add("", 0)
+	f.Add("x", -5)
+
+	f.Fuzz(func(t *testing.T, s string, maxWidth int) {
+		if maxWidth > 200 {
+			maxWidth = 200
+		}
+		if maxWidth < -10 {
+			maxWidth = -10
+		}
+		got := truncateMiddle(s, maxWidth)
+		wantMax := max(0, maxWidth)
+		if w := displayWidth(got); w > wantMax {
+			t.Errorf("truncateMiddle(%q, %d) = %q width %d > %d", s, maxWidth, got, w, wantMax)
+		}
+	})
+}
+
+func FuzzFormatNumber(f *testing.F) {
+	for _, seed := range []int64{math.MinInt64, -1, 0, 999, 1000, 999949, 999950, 1000000, math.MaxInt64} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, n int64) {
+		got := formatNumber(n)
+		if got == "" {
+			t.Fatalf("formatNumber(%d) returned empty string", n)
+		}
+		if got == "1000.0k" {
+			t.Fatalf("formatNumber(%d) = %q failed to step up to M", n, got)
+		}
+	})
+}
+
+func FuzzColoredProgressBar(f *testing.F) {
+	f.Add(int64(0), int64(100), 0.0, 24)
+	f.Add(int64(1), int64(math.MaxInt64), 0.0001, 24)
+	f.Add(int64(math.MaxInt64), int64(math.MaxInt64), 100.0, 24)
+	f.Add(int64(math.MaxInt64), int64(1), 500.0, 24)
+	f.Add(int64(-10), int64(100), -5.0, 10)
+	f.Add(int64(50), int64(100), math.NaN(), 10)
+	f.Add(int64(50), int64(100), math.Inf(1), 10)
+	f.Add(int64(50), int64(100), 50.0, 0)
+	f.Add(int64(50), int64(100), 50.0, -5)
+
+	f.Fuzz(func(t *testing.T, value, maxValue int64, percent float64, width int) {
+		if width > 200 {
+			width = 200
+		}
+		if width < -10 {
+			width = -10
+		}
+		got := coloredProgressBar(value, maxValue, percent, width)
+		if width <= 0 {
+			if got != "" {
+				t.Fatalf("coloredProgressBar(..., width=%d) = %q, want empty", width, got)
+			}
+			return
+		}
+		if w := displayWidth(got); w != width {
+			t.Fatalf("coloredProgressBar(%d, %d, %v, %d) displayWidth=%d, want %d", value, maxValue, percent, width, w, width)
+		}
+	})
 }

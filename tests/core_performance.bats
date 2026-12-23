@@ -101,17 +101,44 @@ EOF
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/base.sh"
 sleep 10 &
-worker=$!
-trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
+w1=$!
+sleep 10 &
+w2=$!
+trap 'kill "$w1" "$w2" 2>/dev/null || true; wait "$w1" "$w2" 2>/dev/null || true' EXIT
 sleep() { return 130; }
 finished=""
 rc=0
-mole_wait_for_any_worker finished "$worker" || rc=$?
+mole_wait_for_any_worker finished "$w1" "$w2" || rc=$?
 [[ "$rc" == 130 && -z "$finished" ]] || exit 1
 printf 'interruption-propagated\n'
 EOF
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || return 1
     [[ "$output" == *"interruption-propagated"* ]] || return 1
+}
+
+@test "mole_wait_for_any_worker propagates trapped signal on single worker" {
+    run /bin/bash <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+trap 'trap_seen=143' TERM
+trap_seen=0
+sleep 10 &
+worker=$!
+trap 'kill "$worker" 2>/dev/null || true; wait "$worker" 2>/dev/null || true' EXIT
+(
+    sleep 0.05
+    kill -TERM "$$"
+) &
+killer=$!
+finished=""
+rc=0
+mole_wait_for_any_worker finished "$worker" || rc=$?
+wait "$killer" 2>/dev/null || true
+[[ "$rc" == 143 && "$trap_seen" == 143 && -z "$finished" ]] || exit 1
+printf 'single-worker-signal-propagated\n'
+EOF
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"single-worker-signal-propagated"* ]] || return 1
 }
 
 @test "bytes_to_human handles large values efficiently" {
@@ -252,11 +279,50 @@ EOF
 
     local scan_jobs
     scan_jobs=$(get_optimal_parallel_jobs "scan")
-    [ "$scan_jobs" -gt "$result" ]
+    [ "$scan_jobs" -ge "$result" ]
 
     local compute_jobs
     compute_jobs=$(get_optimal_parallel_jobs "compute")
     [ "$compute_jobs" -le "$scan_jobs" ]
+}
+
+@test "get_optimal_parallel_jobs caps io and scan concurrency at 8 on high-core machines" {
+    local io_jobs scan_jobs compute_jobs default_jobs
+    io_jobs=$(MOLE_CPU_CORES_CACHE=16 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs "io")
+    scan_jobs=$(MOLE_CPU_CORES_CACHE=16 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs "scan")
+    compute_jobs=$(MOLE_CPU_CORES_CACHE=16 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs "compute")
+    default_jobs=$(MOLE_CPU_CORES_CACHE=16 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs)
+
+    [ "$io_jobs" -eq 8 ]
+    [ "$scan_jobs" -eq 8 ]
+    [ "$compute_jobs" -eq 8 ]
+    [ "$default_jobs" -eq 8 ]
+
+    local low_io low_compute low_default
+    low_io=$(MOLE_CPU_CORES_CACHE=2 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs "io")
+    low_compute=$(MOLE_CPU_CORES_CACHE=2 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs "compute")
+    low_default=$(MOLE_CPU_CORES_CACHE=2 MOLE_MEM_BYTES_CACHE=34359738368 get_optimal_parallel_jobs)
+
+    [ "$low_io" -eq 4 ]
+    [ "$low_compute" -eq 2 ]
+    [ "$low_default" -eq 4 ]
+}
+
+@test "get_optimal_parallel_jobs tightens concurrency to 4 on 8 GiB or smaller machines" {
+    local io_8g scan_8g compute_8g default_8g
+    io_8g=$(MOLE_CPU_CORES_CACHE=8 MOLE_MEM_BYTES_CACHE=8589934592 get_optimal_parallel_jobs "io")
+    scan_8g=$(MOLE_CPU_CORES_CACHE=8 MOLE_MEM_BYTES_CACHE=8589934592 get_optimal_parallel_jobs "scan")
+    compute_8g=$(MOLE_CPU_CORES_CACHE=8 MOLE_MEM_BYTES_CACHE=8589934592 get_optimal_parallel_jobs "compute")
+    default_8g=$(MOLE_CPU_CORES_CACHE=8 MOLE_MEM_BYTES_CACHE=8589934592 get_optimal_parallel_jobs)
+
+    [ "$io_8g" -eq 4 ]
+    [ "$scan_8g" -eq 4 ]
+    [ "$compute_8g" -eq 4 ]
+    [ "$default_8g" -eq 4 ]
+
+    local io_16g
+    io_16g=$(MOLE_CPU_CORES_CACHE=8 MOLE_MEM_BYTES_CACHE=17179869184 get_optimal_parallel_jobs "io")
+    [ "$io_16g" -eq 8 ]
 }
 
 @test "section tracking has minimal overhead" {

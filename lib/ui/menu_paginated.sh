@@ -632,6 +632,8 @@ paginated_multi_select() {
                 # Full names, not the truncated, padded display row.
                 _pm_value="${filter_targets_lower[id]}"
                 _pm_value="${_pm_value//$'\t'/ }"
+                # A leading U+200E (WhatsApp) would sort after Z.
+                mole_strip_invisible_marks _pm_value "$_pm_value"
                 ;;
         esac
     }

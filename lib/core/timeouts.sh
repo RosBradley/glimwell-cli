@@ -32,7 +32,7 @@
 # Intentionally NOT in this table (values that appear hardcoded in lib/):
 #
 #   1s    Volume/filesystem type probes that should be near-instant on a
-#         healthy disk: `df -T`, `diskutil info`, `find -maxdepth 1`. A
+#         healthy disk: `diskutil info`, `find -maxdepth 1`. A
 #         wedge here usually means the volume itself is sick; failing fast
 #         is the right behavior.
 #   8s    External tool calls that are too slow for MEDIUM_PROBE (5s) but
@@ -62,6 +62,7 @@ readonly MOLE_TIMEOUT_QUICK_DETECT_SEC="${MOLE_TIMEOUT_QUICK_DETECT_SEC:-2}"
 readonly MOLE_TIMEOUT_SHORT_QUERY_SEC="${MOLE_TIMEOUT_SHORT_QUERY_SEC:-3}"
 readonly MOLE_TIMEOUT_MEDIUM_PROBE_SEC="${MOLE_TIMEOUT_MEDIUM_PROBE_SEC:-5}"
 readonly MOLE_TIMEOUT_PKG_LIST_SEC="${MOLE_TIMEOUT_PKG_LIST_SEC:-10}"
+readonly MOLE_TIMEOUT_BREW_INFO_SPLIT_SEC=3
 readonly MOLE_TIMEOUT_PKG_CLEANUP_SEC="${MOLE_TIMEOUT_PKG_CLEANUP_SEC:-20}"
 readonly MOLE_TIMEOUT_DISK_VERIFY_SEC="${MOLE_TIMEOUT_DISK_VERIFY_SEC:-30}"
 readonly MOLE_TIMEOUT_HINT_SCAN_SEC="${MOLE_TIMEOUT_HINT_SCAN_SEC:-15}"

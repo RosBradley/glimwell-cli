@@ -208,6 +208,200 @@ EOF
     rm -rf "$base"
 }
 
+@test "safe_clean neither lists nor removes an item another user owns that this user cannot unlink" {
+    local cache="$HOME/.bundle/cache"
+    mkdir -p "$cache/sub"
+    head -c 40000 /dev/zero > "$cache/rake-13.gem"
+    printf 'x' > "$cache/sub/file"
+    chmod 555 "$cache"
+    rm -f "$HOME/Library/Logs/mole/operations.log"
+
+    local mode
+    for mode in dry real; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 MODE="$mode" \
+            /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+if [[ "$MODE" == dry ]]; then DRY_RUN=true; export MOLE_DRY_RUN=1; else DRY_RUN=false; export MOLE_DRY_RUN=0; fi
+MOLE_CURRENT_COMMAND=clean
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+# A fixture cannot be chowned to root without sudo; the cache's entries
+# answer as another user's, the way `sudo bundle` leaves them.
+_mole_path_owned_by_current_user() { [[ "$1" != "$HOME/.bundle/cache/"* && -O "$1" ]]; }
+safe_clean "$HOME"/.bundle/cache/* "Ruby Bundler cache"
+echo "MODE=$MODE FILES=$files_cleaned"
+EOF
+        [ "$status" -eq 0 ] || { chmod 755 "$cache"; echo "$output"; return 1; }
+        [[ "$output" != *"Ruby Bundler cache"* ]] || { chmod 755 "$cache"; echo "$output"; return 1; }
+        [[ "$output" == *"MODE=$mode FILES=0"* ]] || { chmod 755 "$cache"; echo "$output"; return 1; }
+    done
+    chmod 755 "$cache"
+
+    local log="$HOME/Library/Logs/mole/operations.log"
+    [ "$(grep -c 'SKIPPED .*\.bundle/cache/.*(owned by another user)' "$log")" -eq 2 ] || { cat "$log"; return 1; }
+    ! grep -q 'FAILED' "$log" || { cat "$log"; return 1; }
+    [[ -f "$cache/rake-13.gem" && -f "$cache/sub/file" ]] || return 1
+    rm -rf "$HOME/.bundle"
+}
+
+@test "record_dry_run_cleanup_target still records a root-owned item for a sudo sink" {
+    # safe_sudo_remove and safe_sudo_find_delete preview through this recorder
+    # and remove root-owned items themselves; the user-level ownership refusal
+    # must not hide their rows (/Library/Caches is sticky, /private/var/log is
+    # not writable by the user).
+    local logs="$HOME/root-owned-logs"
+    mkdir -p "$logs"
+    printf 'x' > "$logs/install.log"
+    chmod 555 "$logs"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 LOGS="$logs" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+export MOLE_DRY_RUN=1
+_mole_path_owned_by_current_user() { [[ "$1" != "$LOGS/"* && -O "$1" ]]; }
+register_dry_run_cleanup_target() { :; }
+append_dry_run_cleanup_target() { echo "RECORDED=$1"; }
+_mole_user_sink_refuses_on_ownership "$LOGS/install.log" && echo "USER_SINK_REFUSES"
+record_dry_run_cleanup_target "$LOGS/install.log" 1 1 true
+# The sink itself, past its mutable-ancestor downgrade the way it runs under
+# a root-owned parent such as /private/var/log.
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+append_dry_run_cleanup_target() { echo "SUDO_SINK_RECORDED=$1"; }
+safe_sudo_remove "$LOGS/install.log" 1
+EOF
+    chmod 755 "$logs"
+    rm -rf "$logs"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"USER_SINK_REFUSES"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"RECORDED=$logs/install.log"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SUDO_SINK_RECORDED=$logs/install.log"* ]] || { echo "$output"; return 1; }
+}
+
+@test "record_dry_run_cleanup_target skips an electron-updater cache with an active temp download" {
+    local updater_dir="$HOME/Library/Caches/orca-updater"
+    local partial="$updater_dir/pending/temp-Orca-1.4.310-arm64-mac.zip"
+    mkdir -p "$updater_dir/pending"
+    printf 'partial\n' > "$partial"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 \
+        updater_dir="$updater_dir" partial="$partial" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+export MOLE_DRY_RUN=1
+run_with_timeout() { shift; "$@"; }
+register_dry_run_cleanup_target() { :; }
+append_dry_run_cleanup_target() { echo "RECORDED=$1"; }
+lsof() {
+    case " $* " in
+        *" -p 1 "*) printf 'p1\nu0\n'; return 0 ;;
+        *) printf 'n%s\n' "$partial"; return 0 ;;
+    esac
+}
+rc_active=0
+record_dry_run_cleanup_target "$updater_dir" 1024 1 true || rc_active=$?
+printf 'ACTIVE_RC=%s\n' "$rc_active"
+
+command rm -f "$partial"
+printf 'finished\n' > "$updater_dir/pending/Orca-1.4.310-arm64-mac.zip"
+rc_finished=0
+record_dry_run_cleanup_target "$updater_dir" 1024 1 true || rc_finished=$?
+printf 'FINISHED_RC=%s\n' "$rc_finished"
+EOF
+    rm -rf "$updater_dir"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ACTIVE_RC=1"* ]] || return 1
+    [[ "$output" == *"FINISHED_RC=0"* ]] || return 1
+    [[ "$output" == *"RECORDED=$updater_dir"* ]]
+}
+
+@test "cleaners that record their own preview leave out an item another user owns" {
+    # safe_find_delete stands in for the twenty cleaners that preview through
+    # mole_record_user_sink_dry_run_target and remove through safe_remove: the
+    # preview lists nothing the run would skip on ownership.
+    local logs="$HOME/Library/Logs/OtherUser"
+    mkdir -p "$logs"
+    printf 'x' > "$logs/old.log"
+    chmod 555 "$logs"
+    rm -f "$HOME/Library/Logs/mole/operations.log"
+
+    local mode
+    for mode in dry real; do
+        run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 MODE="$mode" LOGS="$logs" \
+            /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+if [[ "$MODE" == dry ]]; then DRY_RUN=true; export MOLE_DRY_RUN=1; else DRY_RUN=false; export MOLE_DRY_RUN=0; fi
+MOLE_CURRENT_COMMAND=clean
+_mole_path_owned_by_current_user() { [[ "$1" != "$LOGS/"* && -O "$1" ]]; }
+register_dry_run_cleanup_target() { :; }
+append_dry_run_cleanup_target() { echo "RECORDED=$1"; }
+safe_find_delete "$LOGS" "*.log" 0 f || true
+mole_record_user_sink_dry_run_target "$LOGS/old.log" 1 1 true || echo "WRAPPER_REFUSED"
+echo "MODE=$MODE DONE"
+EOF
+        [ "$status" -eq 0 ] || { chmod 755 "$logs"; echo "$output"; return 1; }
+        [[ "$output" != *"RECORDED="* ]] || { chmod 755 "$logs"; echo "$output"; return 1; }
+        [[ "$output" == *"WRAPPER_REFUSED"* && "$output" == *"MODE=$mode DONE"* ]] || { chmod 755 "$logs"; echo "$output"; return 1; }
+    done
+    chmod 755 "$logs"
+
+    [[ -f "$logs/old.log" ]] || return 1
+    ! grep -q 'FAILED' "$HOME/Library/Logs/mole/operations.log" 2> /dev/null || { cat "$HOME/Library/Logs/mole/operations.log"; return 1; }
+    rm -rf "$logs"
+}
+
+@test "safe_clean leaves out of the preview many files another user owns in one folder" {
+    # More than 20 mostly-file paths take the batched sizing branch of
+    # _safe_clean_impl, whose preview asks the ownership refusal on its own.
+    local cache="$HOME/.bundle/cache"
+    mkdir -p "$cache"
+    local i
+    for ((i = 1; i <= 24; i++)); do
+        printf 'x' > "$cache/gem-$i.gem"
+    done
+    chmod 555 "$cache"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/clean.sh"
+DRY_RUN=true
+export MOLE_DRY_RUN=1
+MOLE_CURRENT_COMMAND=clean
+files_cleaned=0
+total_size_cleaned=0
+total_items=0
+start_section_spinner() { :; }
+stop_section_spinner() { :; }
+start_inline_spinner() { :; }
+stop_inline_spinner() { :; }
+_mole_path_owned_by_current_user() { [[ "$1" != "$HOME/.bundle/cache/"* && -O "$1" ]]; }
+safe_clean "$HOME"/.bundle/cache/* "Ruby Bundler cache"
+echo "FILES=$files_cleaned"
+EOF
+    chmod 755 "$cache"
+    rm -rf "$HOME/.bundle"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"Ruby Bundler cache"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"FILES=0"* ]] || { echo "$output"; return 1; }
+}
+
 @test "safe_clean keeps the row when a size could not be read" {
     local base="$HOME/safe_clean_unsized"
     mkdir -p "$base/one" "$base/two"
@@ -995,6 +1189,11 @@ SCRIPT
     [[ "$output" == *"MOLE_SUDO_KEEPALIVE_PID=keepalive-pid"* ]]
 }
 
+@test "mo clean emits OSC 7501 at lifecycle transitions only on terminal stderr" {
+    run python3 "$PROJECT_ROOT/tests/clean_program_status_pty.py"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "clean main restores the terminal and exits with an interrupted cleanup status" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_MODE=1 \
         /bin/bash --noprofile --norc <<'SCRIPT'
@@ -1049,6 +1248,117 @@ SCRIPT
     [[ "$output" != *"ENSURE_PLAIN"* ]] || return 1
     [[ "$output" == *"SYSTEM_CLEAN=true"* ]] || return 1
     [[ "$output" != *"Skipped"* ]]
+}
+
+@test "mo clean sudo prompt strips bracketed-paste tail and preserves UTF-8 password under LC_ALL=C" {
+    run python3 - "$PROJECT_ROOT" "$HOME" << 'PY'
+import errno, fcntl, os, pty, select, subprocess, sys, termios, time, tty
+
+root, home = sys.argv[1], sys.argv[2]
+script = r'''
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+ensure_sudo_session() { echo "ENSURE_PLAIN"; return 1; }
+ensure_sudo_session_with_password() {
+    printf 'PW_HEX=%s\n' "$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')"
+    [[ "$1" == $'\xc3\xa9pass' ]]
+}
+drain_pending_input() { :; }
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+'''
+
+def own_tty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+master, slave = pty.openpty()
+try:
+    tty.setcbreak(slave)
+    os.write(master, b'\xc3\xa9pass\x1b[201~\r\n')
+    env = dict(os.environ, PROJECT_ROOT=root, HOME=home, TERM='xterm-256color')
+    proc = subprocess.Popen(
+        ['/bin/bash', '--noprofile', '--norc', '-c', script],
+        env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=own_tty
+    )
+    os.close(slave)
+    slave = None
+    buf = bytearray()
+    deadline = time.monotonic() + 10
+    while select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf.extend(chunk)
+    proc.wait(timeout=5)
+    sys.stdout.write(buf.decode('utf-8', 'replace'))
+    sys.exit(proc.returncode)
+finally:
+    os.close(master)
+    if slave is not None:
+        os.close(slave)
+PY
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"PW_HEX=c3a970617373"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ENSURE_PLAIN"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"SYSTEM_CLEAN=true"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mo clean sudo prompt falls back to native sudo prompt when direct password fails" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+
+ensure_sudo_session_with_password() {
+    echo "ENSURE_PASSWORD_FAILED"
+    return 1
+}
+ensure_sudo_session() {
+    echo "ENSURE_NATIVE_FALLBACK"
+    return 0
+}
+drain_pending_input() { :; }
+read_key() { echo "CHAR:x"; }
+read_clean_sudo_password_remainder() { printf -v "$1" '%s' "wrong"; }
+
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+SCRIPT
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ENSURE_PASSWORD_FAILED"* ]] || return 1
+    [[ "$output" == *"ENSURE_NATIVE_FALLBACK"* ]] || return 1
+    [[ "$output" == *"SYSTEM_CLEAN=true"* ]] || return 1
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+
+ensure_sudo_session_with_password() { return 1; }
+ensure_sudo_session() {
+    echo "ENSURE_NATIVE_FALLBACK_FAILED"
+    return 1
+}
+drain_pending_input() { :; }
+read_key() { echo "CHAR:x"; }
+read_clean_sudo_password_remainder() { printf -v "$1" '%s' "wrong"; }
+
+prompt_for_system_clean
+printf '\nSYSTEM_CLEAN=%s\n' "$SYSTEM_CLEAN"
+SCRIPT
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"ENSURE_NATIVE_FALLBACK_FAILED"* ]] || return 1
+    [[ "$output" == *"Authentication failed"* ]] || return 1
+    [[ "$output" == *"SYSTEM_CLEAN=false"* ]]
 }
 
 @test "mo clean sudo prompt still skips on explicit Space (#1059)" {
@@ -1237,6 +1547,48 @@ EOF
     [ -d "$HOME/.cache/mole/tmp" ]
 }
 
+@test "read-only preview directory still requires a working cleanup ledger" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/bin/clean.sh"
+mkdir "$HOME/locked"
+chmod 500 "$HOME/locked"
+CLEAN_PREVIEW_FINAL_FILE="$HOME/locked/clean-list.txt"
+prepare_clean_preview_file
+write_clean_preview_header
+[[ -f "$CLEAN_PREVIEW_LEDGER_FILE" && ! -e "$CLEAN_PREVIEW_FINAL_FILE" ]] || exit 1
+if publish_clean_preview_file; then exit 1; fi
+create_temp_file() { return 1; }
+if prepare_clean_preview_file; then exit 1; fi
+echo "ledger required"
+EOF
+    [ "$status" -eq 0 ]
+    [[ "$output" == "ledger required" ]] || return 1
+}
+
+@test "mo clean --dry-run keeps the terminal preview when the detailed list is read-only" {
+    local preview="$HOME/.config/mole/clean-list.txt"
+    local cache="$HOME/Library/Caches/TestApp/cache.tmp"
+    mkdir -p "${cache%/*}"
+    echo "cache data" > "$cache"
+    echo "previous preview" > "$preview"
+    chmod 400 "$preview"
+
+    set_mock_sudo_uncached "$HOME"
+    set_mock_host_toolchains "$HOME"
+    run env HOME="$HOME" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=1 \
+        PATH="$TEST_MOCK_BIN:$MOCK_TOOLCHAIN_BIN:$PATH" \
+        "$PROJECT_ROOT/mole" clean --dry-run
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Potential space:"* ]] || return 1
+    [[ "$output" == *"Cleanup preview file could not be written safely"* ]] || return 1
+    [[ "$output" != *"Detailed file list:"* ]] || return 1
+    [[ "$(cat "$preview")" == "previous preview" ]] || return 1
+    [[ "$(cat "$cache")" == "cache data" ]] || return 1
+    grep -Fq "clean-dry-run" "$HOME/Library/Logs/mole/operations.log"
+}
+
 @test "mo clean --dry-run reports user cache without deleting it" {
     mkdir -p "$HOME/Library/Caches/TestApp"
     echo "cache data" > "$HOME/Library/Caches/TestApp/cache.tmp"
@@ -1272,8 +1624,7 @@ PLIST
     run env HOME="$HOME" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=1 \
         PATH="$MOCK_TOOLCHAIN_BIN:$PATH" "$PROJECT_ROOT/mole" clean --dry-run
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Stale login item · ~/Library/LaunchAgents/com.example.stale.plist"* ]] || return 1
-    [[ "$output" == *"review before removing"* ]] || return 1
+    [[ "$output" == *"Stale login item"*"~/Library/LaunchAgents/com.example.stale.plist"* ]] || return 1
     [ -f "$HOME/Library/LaunchAgents/com.example.stale.plist" ]
 }
 
@@ -1301,7 +1652,7 @@ PLIST
     test_home="$(mktemp -d "${BATS_TEST_TMPDIR}/clean-1282-home.XXXXXX")"
     mkdir -p "$test_home/.config/mole"
 
-    local explicit_cache="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches"
+    local explicit_cache="$test_home/Library/Containers/com.apple.AppStore/Data/Library/Caches"
     local generic_cache="$test_home/Library/Containers/com.example.generic/Data/Library/Caches"
     local compiled_cache="$generic_cache/com.apple.e5rt.e5bundlecache"
     local whitelisted_cache="$test_home/Library/Containers/com.example.whitelisted/Data/Library/Caches"
@@ -1339,6 +1690,47 @@ PLIST
         grep -qF "$preview_total" || return 1
     # The box keeps two lines: the total and the file list.
     [[ "$output" != *"Categories:"* && "$output" != *"add protection rules"* ]] || return 1
+}
+
+@test "mo clean protects mediaanalysisd, SiriEntityCache, and Suggestions (#2504)" {
+    local test_home
+    test_home="$(mktemp -d "${BATS_TEST_TMPDIR}/clean-2504-home.XXXXXX")"
+    mkdir -p "$test_home/.config/mole"
+
+    local media_tmp="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/tmp/Pissarro"
+    local media_cache="$test_home/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/com.apple.VisualIntelligence"
+    local siri_cache="$test_home/Library/Caches/SiriEntityCache"
+    local suggestions_dir="$test_home/Library/Suggestions/Harvesting"
+    mkdir -p "$media_tmp" "$media_cache" "$siri_cache" "$suggestions_dir"
+    dd if=/dev/zero of="$media_tmp/state.bin" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$media_cache/ocr.index" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$siri_cache/entities.db" bs=1024 count=64 2> /dev/null
+    dd if=/dev/zero of="$suggestions_dir/harvest.kvcache" bs=1024 count=64 2> /dev/null
+
+    run env HOME="$test_home" PROJECT_ROOT="$PROJECT_ROOT" bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+should_protect_path "$HOME/Library/Containers/com.apple.mediaanalysisd/Data/tmp/Pissarro"
+should_protect_path "$HOME/Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/com.apple.VisualIntelligence"
+should_protect_path "$HOME/Library/Caches/SiriEntityCache"
+should_protect_path "$HOME/Library/Suggestions/Harvesting"
+EOF
+    [ "$status" -eq 0 ]
+
+    set_mock_sudo_uncached "$test_home"
+    set_mock_host_toolchains "$test_home"
+    run env HOME="$test_home" MOLE_TEST_MODE=0 MOLE_TEST_NO_AUTH=1 \
+        MOLE_TIMEOUT_MEDIUM_PROBE_SEC=30 \
+        PATH="$TEST_MOCK_BIN:$MOCK_TOOLCHAIN_BIN:$PATH" \
+        "$PROJECT_ROOT/mole" clean --dry-run
+    [ "$status" -eq 0 ]
+
+    local preview="$test_home/.config/mole/clean-list.txt"
+    if [[ -f "$preview" ]]; then
+        [[ "$(grep -cF "com.apple.mediaanalysisd" "$preview")" -eq 0 ]] || return 1
+        [[ "$(grep -cF "SiriEntityCache" "$preview")" -eq 0 ]] || return 1
+        [[ "$(grep -cF "Library/Suggestions" "$preview")" -eq 0 ]] || return 1
+    fi
 }
 
 @test "dry-run ledger keeps shell-timeout child candidates and unknown sizes" {
@@ -1402,6 +1794,8 @@ mkdir -p "$child" "$sibling" "$unknown_child" "$early_child" "$dup_child" "$newl
 
 for engine in perl bash; do
     if [[ "$engine" == "bash" ]]; then
+        # No perl at all: neither the system perl timeout.sh resolved nor a PATH one.
+        MO_TIMEOUT_PERL_BIN=""
         command() {
             if [[ "${1:-}" == "-v" && "${2:-}" == "perl" ]]; then
                 return 1
@@ -1508,6 +1902,8 @@ render_case() {
 }
 render_case perl mixed
 render_case perl covered
+# No perl at all: neither the system perl timeout.sh resolved nor a PATH one.
+MO_TIMEOUT_PERL_BIN=""
 command() {
     if [[ "${1:-}" == "-v" && "${2:-}" == "perl" ]]; then
         return 1
@@ -1537,6 +1933,33 @@ EOF
     [[ "$output" == *"MIXED_LEDGER_EQUAL"* ]] || return 1
     [[ "$output" == *"COVERED_LEDGER_EQUAL"* ]] || return 1
     [[ "$output" == *"MIXED_PREVIEW_EQUAL"* ]] || return 1
+}
+
+@test "dry-run ledger runs the system perl, not a broken PATH shim (#2149)" {
+    # A plenv shim with no version selected: it never runs anything.
+    mole_test_fake_command perl 'echo "plenv: perl: command not found" >&2; exit 127'
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+# Resolve the perl backend again with the shim first in PATH, as a fresh run does.
+unset MO_TIMEOUT_INITIALIZED MO_TIMEOUT_BIN MO_TIMEOUT_PERL_BIN
+source "$PROJECT_ROOT/bin/clean.sh"
+
+DRY_RUN=true
+CLEAN_PREVIEW_FINAL_FILE="$HOME/perl-shim-preview.txt"
+prepare_clean_preview_file
+printf '%s\0%s\0%s\0%s\0%s\0%s\0' "path:/p" 100 1 true "Section" "/p" \
+    >> "$CLEAN_PREVIEW_LEDGER_FILE"
+render_clean_preview_from_ledger
+printf 'TOTAL_KB=%s ITEMS=%s\n' "$total_size_cleaned" "$files_cleaned"
+EOF
+
+    [ "$status" -eq 0 ] || {
+        echo "$output"
+        return 1
+    }
+    [[ "$output" == *"TOTAL_KB=100 ITEMS=1"* ]]
 }
 
 @test "dry-run preview propagates live-cache and SQLite safety timeouts" {
@@ -1694,14 +2117,15 @@ EOF
     }
 }
 
-@test "FINDER_METADATA_SENTINEL in whitelist protects .DS_Store files" {
+@test "DS_STORE_SENTINEL in whitelist protects .DS_Store files" {
     mkdir -p "$HOME/Documents"
     touch "$HOME/Documents/.DS_Store"
 
-    # The sentinel's value is FINDER_METADATA; FINDER_METADATA_SENTINEL is the
-    # variable name and matches nothing in a whitelist file.
+    # Format 2: DS_STORE and FINDER_METADATA are independently optional.
     cat > "$HOME/.config/mole/whitelist" << EOF
+# mole_whitelist_format=2
 FINDER_METADATA
+DS_STORE
 EOF
 
     # Two halves of the real mechanism: load_whitelist must surface the sentinel so
@@ -1715,17 +2139,17 @@ source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/manage/whitelist.sh"
 source "$PROJECT_ROOT/lib/clean/user.sh"
 load_whitelist
-sentinel_loaded=false
+ds_store_loaded=false
+metadata_loaded=false
 if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
     for entry in "${WHITELIST_PATTERNS[@]}"; do
-        if [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]]; then
-            sentinel_loaded=true
-            break
-        fi
+        [[ "$entry" == "$DS_STORE_SENTINEL" ]] && ds_store_loaded=true
+        [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]] && metadata_loaded=true
     done
 fi
-echo "sentinel_loaded=$sentinel_loaded"
+echo "ds_store_loaded=$ds_store_loaded metadata_loaded=$metadata_loaded"
 
+PROTECT_DS_STORE=true
 PROTECT_FINDER_METADATA=true
 clean_ds_store_tree() { echo "CLEANED:$1"; }
 clean_finder_metadata
@@ -1733,16 +2157,17 @@ echo "done"
 SCRIPT
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"sentinel_loaded=true"* ]] || return 1
+    [[ "$output" == *"ds_store_loaded=true"* ]] || return 1
+    [[ "$output" == *"metadata_loaded=true"* ]] || return 1
     [[ "$output" != *"CLEANED:"* ]] || return 1
     [[ "$output" == *"done"* ]] || return 1
     [ -f "$HOME/Documents/.DS_Store" ]
 }
 
-@test "custom whitelist without FINDER_METADATA still protects .DS_Store via safety merge (#1396)" {
+@test "custom pre-split whitelist still protects both .DS_Store and metadata via migration (#1396, #2214)" {
     mkdir -p "$HOME/Documents" "$HOME/.config/mole"
     touch "$HOME/Documents/.DS_Store"
-    # Pre-FINDER_METADATA user file: custom path only, no sentinel.
+    # Pre-split user file: custom path only, no sentinel and no format header.
     printf '%s\n' "$HOME/.cache/custom-keep/*" > "$HOME/.config/mole/whitelist"
 
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SCRIPT'
@@ -1750,22 +2175,16 @@ set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/user.sh"
 
-# Mirror bin/clean.sh load + safety merge + protect flag.
-declare -a WHITELIST_PATTERNS=()
-while IFS= read -r line; do
-    [[ -z "$line" || "$line" =~ ^# ]] && continue
-    WHITELIST_PATTERNS+=("$line")
-done < "$HOME/.config/mole/whitelist"
-ensure_safety_whitelist_patterns
+# Mirror bin/clean.sh: shared loader applies pre-split migration and safety.
+load_mole_whitelist "$HOME"
 
 PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
 for entry in "${WHITELIST_PATTERNS[@]}"; do
-    if [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]]; then
-        PROTECT_FINDER_METADATA=true
-        break
-    fi
+    [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]] && PROTECT_FINDER_METADATA=true
+    [[ "$entry" == "$DS_STORE_SENTINEL" ]] && PROTECT_DS_STORE=true
 done
-echo "protect=$PROTECT_FINDER_METADATA"
+echo "protect_metadata=$PROTECT_FINDER_METADATA protect_ds=$PROTECT_DS_STORE"
 
 clean_ds_store_tree() { echo "CLEANED:$1"; }
 clean_finder_metadata
@@ -1773,10 +2192,46 @@ echo "done"
 SCRIPT
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    [[ "$output" == *"protect=true"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"protect_metadata=true"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"protect_ds=true"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"CLEANED:"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"done"* ]] || return 1
     [ -f "$HOME/Documents/.DS_Store" ]
+}
+
+@test "post-split whitelist without DS_STORE cleans .DS_Store but keeps metadata protection" {
+    mkdir -p "$HOME/Documents" "$HOME/.config/mole"
+    touch "$HOME/Documents/.DS_Store"
+    cat > "$HOME/.config/mole/whitelist" << EOF
+# mole_whitelist_format=2
+FINDER_METADATA
+$HOME/.cache/custom-keep/*
+EOF
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/user.sh"
+load_mole_whitelist "$HOME"
+
+PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
+for entry in "${WHITELIST_PATTERNS[@]}"; do
+    [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]] && PROTECT_FINDER_METADATA=true
+    [[ "$entry" == "$DS_STORE_SENTINEL" ]] && PROTECT_DS_STORE=true
+done
+echo "protect_metadata=$PROTECT_FINDER_METADATA protect_ds=$PROTECT_DS_STORE"
+
+clean_ds_store_tree() { echo "CLEANED:$1"; }
+clean_finder_metadata
+echo "done"
+SCRIPT
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"protect_metadata=true"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"protect_ds=false"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"CLEANED:"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"done"* ]] || return 1
 }
 
 @test "_clean_recent_items removes shared file lists" {
@@ -1968,6 +2423,87 @@ EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"Time Machine cleanup · skipped (backup in progress)"* ]]
+}
+
+@test "safe_clean names the item it is cleaning and its position on a TTY" {
+    if ! /usr/bin/script -q /dev/null /usr/bin/true < /dev/null > /dev/null 2>&1; then
+        skip "script cannot allocate a TTY in this environment"
+    fi
+
+    local base="$HOME/safe_clean_progress"
+    mkdir -p "$base/alpha" "$base/beta" "$base/gamma" "$base/huge" "$base/slow" "$base/solo"
+    printf 'x' > "$base/alpha/data"
+    printf 'x' > "$base/beta/data"
+    printf 'x' > "$base/gamma/data"
+    /bin/dd if=/dev/zero of="$base/huge/data" bs=1024 count=2048 2> /dev/null
+    printf 'x' > "$base/slow/data"
+    printf 'x' > "$base/solo/data"
+    local esc_dir="$base/esc"$'\033'"[31m"
+    mkdir -p "$esc_dir"
+    printf 'x' > "$esc_dir/data"
+    local long_dir="$base/com.example.averyveryverylongvendor.ShipIt"
+    mkdir -p "$long_dir"
+    printf 'x' > "$long_dir/data"
+    local unicode_dir="$base/Meeting recording 2026-11-21 - release highlights 🎬🚀-preview.mov"
+    local ellipsis_dir="$base/Meeting …🎬🚀-preview.mkv"
+    mkdir -p "$unicode_dir" "$ellipsis_dir"
+    printf 'x\n' > "$unicode_dir/data"
+    printf 'x\n' > "$ellipsis_dir/data"
+    local messages="$HOME/safe_clean_progress.log"
+    : > "$messages"
+
+    # shellcheck disable=SC2016  # inner bash expands these from its environment
+    env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" BASE="$base" MESSAGES="$messages" ESC_DIR="$esc_dir" \
+        LONG_DIR="$long_dir" UNICODE_DIR="$unicode_dir" ELLIPSIS_DIR="$ellipsis_dir" COLUMNS=60 \
+        MOLE_TEST_MODE=1 TERM=xterm-256color \
+        /usr/bin/script -q /dev/null /bin/bash --noprofile --norc -c '
+            source "$PROJECT_ROOT/lib/core/common.sh"
+            source "$PROJECT_ROOT/bin/clean.sh"
+            [[ "$(tput cols)" == 60 ]] || exit 1
+            DRY_RUN=false
+            start_section_spinner() {
+                format_spinner_message "$1" >> "$MESSAGES"
+                printf "\n" >> "$MESSAGES"
+            }
+            stop_section_spinner() { :; }
+            stop_inline_spinner() { :; }
+            is_path_whitelisted() { return 1; }
+            eval "_orig_$(declare -f get_cleanup_path_size_kb)"
+            get_cleanup_path_size_kb() {
+                if [[ "$1" == */slow ]]; then
+                    return 124
+                fi
+                _orig_get_cleanup_path_size_kb "$@"
+            }
+            safe_remove() { /bin/rm -rf "$1"; return 0; } # SAFE: test fixture
+            safe_clean "$BASE/alpha" "$BASE/beta" "$BASE/gamma" "$BASE/huge" "$BASE/slow" "Test cache"
+            safe_clean "$BASE/solo/" "Solo cache"
+            safe_clean "$ESC_DIR" "Esc cache"
+            safe_clean "$LONG_DIR" "Long cache"
+            safe_clean "$UNICODE_DIR" "Long cache"
+            safe_clean "$ELLIPSIS_DIR" "Long cache"
+        ' < /dev/null > /dev/null 2>&1
+
+    # No redundant bare "Cleaning..." frame before the named first item.
+    ! grep -qxF "Cleaning..." "$messages" || { cat "$messages"; return 1; }
+    # The 2MB item and the timed-out-sizing item are each named with position
+    # even though the previous update came less than a second earlier.
+    grep -qxF "Cleaning Test cache 4/5 · huge" "$messages" || { cat "$messages"; return 1; }
+    grep -qxF "Cleaning Test cache 5/5 · slow" "$messages" || { cat "$messages"; return 1; }
+    # Small batches (<=3) also name the active item and strip trailing slashes.
+    grep -qxF "Cleaning Solo cache 1/1 · solo" "$messages" || { cat "$messages"; return 1; }
+    # A control byte in a name on disk never reaches the terminal raw.
+    grep -qxF "Cleaning Esc cache 1/1 · esc?[31m" "$messages" || { cat -v "$messages"; return 1; }
+    ! grep -q $'\033' "$messages" || { cat -v "$messages"; return 1; }
+    # No label ends in "...", which after a name reads as a cut name.
+    ! grep -q '\.\.\.$' "$messages" || { cat "$messages"; return 1; }
+    # A name too long for 60 columns keeps its head and distinguishing tail.
+    grep -qxF "Cleaning Long cache 1/1 · com.exam…ongvendor.ShipIt" "$messages" || { cat "$messages"; return 1; }
+    # The real formatter preserves both suffixes, including for a literal ellipsis in the filename.
+    grep -qE "^Cleaning Long cache 1/1 · .*….*-preview[.]mov$" "$messages" || { cat "$messages"; return 1; }
+    grep -qE "^Cleaning Long cache 1/1 · .*….*-preview[.]mkv$" "$messages" || { cat "$messages"; return 1; }
+    [[ ! -e "$base/huge" && ! -e "$base/slow" && ! -e "$base/solo" ]] || return 1
+    rm -rf "$base" "$messages"
 }
 
 @test "start_section recycles an idle section header in place on a TTY" {
@@ -2416,7 +2952,7 @@ SCRIPT
     touch "$caches/com.example.refused/blob"
     chmod 555 "$caches" "$logs"
 
-    run env HOME="$HOME" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
     chmod 755 "$caches" "$logs"
 
     [ "$status" -eq 1 ]
@@ -2432,7 +2968,7 @@ SCRIPT
     mkdir -p "$caches" "$logs"
     chmod 555 "$caches"
 
-    run env HOME="$HOME" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
     chmod 755 "$caches"
 
     [ "$status" -eq 0 ]
@@ -2463,7 +2999,7 @@ SH
     local bin_dir
     bin_dir=$(_failing_write_check_tool mktemp "No space left on device")
 
-    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
 
     [ "$status" -eq 0 ]
     [[ "$output" != *"was refused"* ]] || return 1
@@ -2473,7 +3009,7 @@ SH
     local bin_dir
     bin_dir=$(_failing_write_check_tool rmdir "No space left on device")
 
-    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
     find "$HOME/Library" -maxdepth 2 -name '.mole-write-check.*' -exec /bin/rmdir {} +
 
     [ "$status" -eq 0 ]
@@ -2484,7 +3020,7 @@ SH
     local bin_dir
     bin_dir=$(_failing_write_check_tool rmdir "Operation not permitted")
 
-    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" PATH="$bin_dir:$PATH" MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
     find "$HOME/Library" -maxdepth 2 -name '.mole-write-check.*' -exec /bin/rmdir {} +
 
     [ "$status" -eq 1 ]
@@ -2492,7 +3028,7 @@ SH
 }
 
 @test "the write check ignores stderr noise from a healthy mktemp and refusal words in a path" {
-    run env HOME="$HOME" MallocStackLogging=1 MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh"
+    run env HOME="$HOME" MallocStackLogging=1 MOLE_TEST_MODE=1 MO_NO_OPLOG=1 "$PROJECT_ROOT/bin/clean.sh" < /dev/null
     [ "$status" -eq 0 ]
     [[ "$output" != *"was refused"* ]] || return 1
 

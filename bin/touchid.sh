@@ -33,7 +33,18 @@ readonly PAM_TID_LINE="auth       sufficient     pam_tid.so"
 
 secure_install_pam() {
     local src="$1" dst="$2"
-    sudo install -m 444 -o root -g wheel "$src" "$dst" && rm -f "$src"
+    sudo install -m 444 -o root -g wheel "$src" "$dst" && rm -f "$src" # SAFE: mktemp staging file the caller created
+}
+
+# Strip pam_tid.so into an existing mktemp staging file; grep exits 1 when no
+# lines remain, while an unopenable redirect outside the group yields 2.
+_strip_pam_tid_to_file() {
+    local src="$1" dst="$2" strip_rc=0
+    { grep -v "pam_tid.so" "$src" || strip_rc=$?; } >| "$dst" || strip_rc=2
+    if [[ $strip_rc -gt 1 ]]; then
+        log_error "Failed to read $src"
+        return 1
+    fi
 }
 
 # Check if Touch ID is already configured
@@ -54,7 +65,7 @@ is_touchid_configured() {
 supports_touchid() {
     # Check if bioutil exists and has Touch ID capability
     if command -v bioutil &> /dev/null; then
-        bioutil -r 2> /dev/null | grep -q "Touch ID" && return 0
+        bioutil -r 2> /dev/null | grep "Touch ID" > /dev/null && return 0
     fi
 
     # Fallback: check if running on Apple Silicon or modern Intel Mac
@@ -122,8 +133,8 @@ enable_touchid() {
             if mole_pam_enables_touchid "$PAM_SUDO_FILE"; then
                 # Clean up legacy config
                 temp_file=$(create_temp_file)
-                grep -v "pam_tid.so" "$PAM_SUDO_FILE" > "$temp_file"
-                if secure_install_pam "$temp_file" "$PAM_SUDO_FILE" 2> /dev/null; then
+                if _strip_pam_tid_to_file "$PAM_SUDO_FILE" "$temp_file" &&
+                    secure_install_pam "$temp_file" "$PAM_SUDO_FILE" 2> /dev/null; then
                     echo -e "${GREEN}${ICON_SUCCESS} Cleanup legacy configuration${NC}"
                 fi
             fi
@@ -138,25 +149,38 @@ enable_touchid() {
             is_legacy_configured=true
         fi
 
-        # Function to write to sudo_local
+        # Refuse a directory target before staging, installing, or migrating legacy rules.
+        if [[ -d "$PAM_SUDO_LOCAL_FILE" ]]; then
+            log_error "Refusing to write to directory: $PAM_SUDO_LOCAL_FILE"
+            return 1
+        fi
+
+        # Stage sudo_local into a temp file and install it via secure_install_pam
         local write_success=false
+        local staged=false
         if [[ ! -f "$PAM_SUDO_LOCAL_FILE" ]]; then
             # Create the file
-            echo "# sudo_local: local customizations for sudo" | sudo tee "$PAM_SUDO_LOCAL_FILE" > /dev/null
-            echo "$PAM_TID_LINE" | sudo tee -a "$PAM_SUDO_LOCAL_FILE" > /dev/null
-            sudo chmod 444 "$PAM_SUDO_LOCAL_FILE"
-            sudo chown root:wheel "$PAM_SUDO_LOCAL_FILE"
-            write_success=true
+            if temp_file=$(create_temp_file) &&
+                printf '%s\n%s\n' "# sudo_local: local customizations for sudo" "$PAM_TID_LINE" >| "$temp_file"; then
+                staged=true
+            fi
+        elif ! mole_pam_enables_touchid "$PAM_SUDO_LOCAL_FILE"; then
+            # Append if not present, guaranteeing a trailing newline after existing content
+            if temp_file=$(create_temp_file) && {
+                LC_ALL=C awk '1' < "$PAM_SUDO_LOCAL_FILE" &&
+                    printf '%s\n' "$PAM_TID_LINE"
+            } >| "$temp_file"; then
+                staged=true
+            fi
         else
-            # Append if not present
-            if ! mole_pam_enables_touchid "$PAM_SUDO_LOCAL_FILE"; then
-                temp_file=$(create_temp_file)
-                cp "$PAM_SUDO_LOCAL_FILE" "$temp_file"
-                echo "$PAM_TID_LINE" >> "$temp_file"
-                secure_install_pam "$temp_file" "$PAM_SUDO_LOCAL_FILE"
+            write_success=true # Already there (should be caught by first check, but safe fallback)
+        fi
+
+        if [[ -n "$temp_file" ]]; then
+            if $staged && secure_install_pam "$temp_file" "$PAM_SUDO_LOCAL_FILE"; then
                 write_success=true
             else
-                write_success=true # Already there (should be caught by first check, but safe fallback)
+                rm -f "$temp_file" # SAFE: mktemp staging file created above
             fi
         fi
 
@@ -164,7 +188,7 @@ enable_touchid() {
             # If we migrated from legacy, clean it up now
             if $is_legacy_configured; then
                 temp_file=$(create_temp_file)
-                grep -v "pam_tid.so" "$PAM_SUDO_FILE" > "$temp_file"
+                _strip_pam_tid_to_file "$PAM_SUDO_FILE" "$temp_file" || return 1
                 secure_install_pam "$temp_file" "$PAM_SUDO_FILE"
                 log_success "Touch ID migrated to sudo_local"
             else
@@ -206,7 +230,7 @@ enable_touchid() {
             inserted = 1
         }
         { print }
-    ' "$PAM_SUDO_FILE" > "$temp_file"
+    ' "$PAM_SUDO_FILE" >| "$temp_file"
 
     # Verify content change
     if cmp -s "$PAM_SUDO_FILE" "$temp_file"; then
@@ -247,15 +271,17 @@ disable_touchid() {
 
     # Check sudo_local first
     if [[ -f "$PAM_SUDO_LOCAL_FILE" ]] && mole_pam_enables_touchid "$PAM_SUDO_LOCAL_FILE"; then
-        # Remove from sudo_local
+        # Remove from sudo_local and legacy sudo rewrites via _strip_pam_tid_to_file
+        # so an empty result (grep -v exits 1) or inherited noclobber succeeds,
+        # while a failed temp-file open returns an error cleanly.
         temp_file=$(create_temp_file)
-        grep -v "pam_tid.so" "$PAM_SUDO_LOCAL_FILE" > "$temp_file"
+        _strip_pam_tid_to_file "$PAM_SUDO_LOCAL_FILE" "$temp_file" || return 1
 
         if secure_install_pam "$temp_file" "$PAM_SUDO_LOCAL_FILE" 2> /dev/null; then
             # Since we modified sudo_local, we should also check if it's in sudo file (legacy cleanup)
             if mole_pam_enables_touchid "$PAM_SUDO_FILE"; then
                 temp_file=$(create_temp_file)
-                grep -v "pam_tid.so" "$PAM_SUDO_FILE" > "$temp_file"
+                _strip_pam_tid_to_file "$PAM_SUDO_FILE" "$temp_file" || return 1
                 secure_install_pam "$temp_file" "$PAM_SUDO_FILE"
             fi
             echo -e "${GREEN}${ICON_SUCCESS} Touch ID disabled, removed from sudo_local${NC}"
@@ -280,7 +306,7 @@ disable_touchid() {
 
         # Remove pam_tid.so line
         temp_file=$(create_temp_file)
-        grep -v "pam_tid.so" "$PAM_SUDO_FILE" > "$temp_file"
+        _strip_pam_tid_to_file "$PAM_SUDO_FILE" "$temp_file" || return 1
 
         if secure_install_pam "$temp_file" "$PAM_SUDO_FILE" 2> /dev/null; then
             echo -e "${GREEN}${ICON_SUCCESS} Touch ID disabled${NC}"

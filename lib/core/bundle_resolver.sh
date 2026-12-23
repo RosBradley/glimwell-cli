@@ -11,8 +11,12 @@ if [[ -n "${_MOLE_BUNDLE_RESOLVER_LOADED:-}" ]]; then
 fi
 readonly _MOLE_BUNDLE_RESOLVER_LOADED=1
 
-_MOLE_BUNDLE_RESOLVER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${MOLE_TIMEOUTS_LOADED:-}" ]]; then
+    _mole_src="${BASH_SOURCE[0]}"
+    _mole_dir="${_mole_src%/*}"
+    [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+    _MOLE_BUNDLE_RESOLVER_DIR="$(cd "$_mole_dir" && pwd)"
+    unset _mole_src _mole_dir
     # shellcheck source=lib/core/timeouts.sh
     source "$_MOLE_BUNDLE_RESOLVER_DIR/timeouts.sh"
 fi
@@ -32,6 +36,70 @@ _MOLE_BUNDLE_RESOLVER_APP_ROOTS=(
     "$HOME/Library/Input Methods"
 )
 
+# A few macOS apps (NetBird UI) ship Info.plist and their executable at the
+# bundle root with no Contents/ directory. Accept that layout only with the
+# evidence of a real app: the plist names a CFBundleExecutable that sits next
+# to it as a regular executable file, not a link. A flat directory holding only
+# a plist, or a PlayCover alias whose files link into its container, still
+# fails, so the caller keeps failing closed there.
+mole_flat_bundle_info_plist() {
+    local app="$1"
+    local info="$app/Info.plist"
+    # Launcher aliases in this folder are decided by the strict alias check only.
+    [[ "${app%/*}" != "$HOME/Applications/PlayCover" ]] || return 1
+    [[ ! -e "$app/Contents" && ! -L "$app/Contents" && -f "$info" && ! -L "$info" ]] || return 1
+    local executable=""
+    executable=$(/usr/bin/plutil -extract CFBundleExecutable raw "$info" 2> /dev/null) || return 1
+    [[ -n "$executable" && "$executable" != */* && "$executable" != . && "$executable" != .. ]] || return 1
+    [[ -f "$app/$executable" && -x "$app/$executable" && ! -L "$app/$executable" ]] || return 1
+    printf '%s\n' "$info"
+}
+
+# Return 0 when Spotlight answers a bundle-id query at all, proven by finding
+# Finder; 1 when it does not (indexing off, a broken store, a timeout). A
+# Spotlight miss alone cannot rule out an app installed outside the scanned
+# roots, so callers that delete a live service ask this before trusting one.
+# Statuses of 128 and above are signals and are passed on.
+mole_spotlight_answers_bundle_queries() {
+    local deadline_seconds="${1:-}"
+    command -v mdfind > /dev/null 2>&1 || return 1
+    local probe_timeout="$MOLE_TIMEOUT_QUICK_DETECT_SEC"
+    if [[ -n "$deadline_seconds" ]] && declare -f _mole_timeout_with_deadline > /dev/null 2>&1; then
+        probe_timeout=$(_mole_timeout_with_deadline "$probe_timeout" "$deadline_seconds") || return 1
+    fi
+    local answer="" probe_rc=0
+    if declare -f run_with_timeout > /dev/null 2>&1; then
+        answer=$(run_with_timeout "$probe_timeout" mdfind -onlyin /System/Library/CoreServices \
+            "kMDItemCFBundleIdentifier == 'com.apple.finder'" 2> /dev/null) || probe_rc=$?
+    else
+        answer=$(mdfind -onlyin /System/Library/CoreServices \
+            "kMDItemCFBundleIdentifier == 'com.apple.finder'" 2> /dev/null) || probe_rc=$?
+    fi
+    [[ $probe_rc -ge 128 ]] && return "$probe_rc"
+    [[ $probe_rc -eq 0 ]] || return 1
+    /usr/bin/grep -qxF /System/Library/CoreServices/Finder.app <<< "$answer"
+}
+
+# Return 0 only when an app root is proven gone, as lstat's ENOENT or ENOTDIR
+# would say: the nearest visible ancestor is a folder this user can search, or
+# is not a folder at all (links before the root are followed, as lstat does).
+# A root behind a folder this user cannot search is unknown: its apps may be
+# there.
+_mole_bundle_app_root_proven_absent() {
+    local root="$1"
+    [[ "$root" == /* && ! -e "$root" && ! -L "$root" ]] || return 1
+    local ancestor="$root"
+    while [[ "$ancestor" != / ]]; do
+        ancestor="${ancestor%/*}"
+        [[ -n "$ancestor" ]] || ancestor=/
+        if [[ -e "$ancestor" ]]; then
+            [[ ! -d "$ancestor" || -x "$ancestor" ]]
+            return
+        fi
+    done
+    return 1
+}
+
 # Return 0 if some installed app either has the given CFBundleIdentifier, or
 # registers a privileged helper with that ID via SMJobBless
 # (Contents/Library/LaunchServices/<id>). Return 1 otherwise.
@@ -46,39 +114,6 @@ bundle_has_installed_app() {
     # Reject malformed IDs to avoid feeding junk into mdfind/find.
     mole_is_reverse_dns_bundle_id "$bundle_id" || return 1
 
-    # Fast path: Spotlight. Gated with a timeout because mdfind has been known
-    # to wedge on misconfigured indexes.
-    if command -v mdfind > /dev/null 2>&1; then
-        # Ordinary lookup failures fall through to the filesystem scan below;
-        # signals are propagated so a destructive caller cannot ignore Ctrl-C.
-        local hit=""
-        if declare -f run_with_timeout > /dev/null 2>&1; then
-            local mdfind_timeout="$MOLE_TIMEOUT_QUICK_DETECT_SEC"
-            if [[ -n "$deadline_seconds" ]] && declare -f _mole_timeout_with_deadline > /dev/null 2>&1; then
-                mdfind_timeout=$(_mole_timeout_with_deadline "$mdfind_timeout" "$deadline_seconds") || return 0
-            fi
-            local mdfind_rc=0
-            hit=$(run_with_timeout "$mdfind_timeout" mdfind \
-                "kMDItemCFBundleIdentifier == '$bundle_id'" 2> /dev/null) || mdfind_rc=$?
-            [[ $mdfind_rc -ge 128 ]] && return "$mdfind_rc"
-            hit="${hit%%$'\n'*}"
-        else
-            local mdfind_rc=0
-            hit=$(mdfind "kMDItemCFBundleIdentifier == '$bundle_id'" 2> /dev/null) || mdfind_rc=$?
-            [[ $mdfind_rc -ge 128 ]] && return "$mdfind_rc"
-            hit="${hit%%$'\n'*}"
-        fi
-        [[ -n "$hit" ]] && return 0
-    fi
-
-    # Slow path: walk known app roots. Reads each Info.plist CFBundleIdentifier
-    # and checks for an SMJobBless helper registered under this bundle ID. This
-    # covers the two classes of false positive we saw:
-    #   - App-owned launch agents whose bundle ID Spotlight failed to index
-    #     (e.g. org.keepassxc.KeePassXC from Homebrew) -- issue #732
-    #   - Privileged helpers embedded in a parent .app under
-    #     Contents/Library/LaunchServices/<helper-bundle-id> (e.g. the Adobe
-    #     ARMDC helpers shipped inside Adobe Acrobat DC.app) -- issue #733
     # Bundle IDs are case-insensitive on macOS and helper suffixes ship in both
     # cases (com.foo.app.helper, com.stclairsoft.AppTamer.Helper), so derive the
     # parent ID and compare identifiers on lowercased copies. See #1210.
@@ -94,22 +129,67 @@ bundle_has_installed_app() {
         fi
     done
 
+    # Spotlight asks for the parent too: an app installed outside every root
+    # below (a Downloads copy, an external disk) answers only to its own id.
+    local spotlight_query="kMDItemCFBundleIdentifier == '$bundle_id'c"
+    [[ -z "$parent_id_lower" ]] ||
+        spotlight_query="$spotlight_query || kMDItemCFBundleIdentifier == '$parent_id_lower'c"
+
+    # Fast path: Spotlight. Gated with a timeout because mdfind has been known
+    # to wedge on misconfigured indexes.
+    if command -v mdfind > /dev/null 2>&1; then
+        # Ordinary lookup failures fall through to the filesystem scan below;
+        # signals are propagated so a destructive caller cannot ignore Ctrl-C.
+        local hit=""
+        if declare -f run_with_timeout > /dev/null 2>&1; then
+            local mdfind_timeout="$MOLE_TIMEOUT_QUICK_DETECT_SEC"
+            if [[ -n "$deadline_seconds" ]] && declare -f _mole_timeout_with_deadline > /dev/null 2>&1; then
+                mdfind_timeout=$(_mole_timeout_with_deadline "$mdfind_timeout" "$deadline_seconds") || return 0
+            fi
+            local mdfind_rc=0
+            hit=$(run_with_timeout "$mdfind_timeout" mdfind \
+                "$spotlight_query" 2> /dev/null) || mdfind_rc=$?
+            [[ $mdfind_rc -ge 128 ]] && return "$mdfind_rc"
+            hit="${hit%%$'\n'*}"
+        else
+            local mdfind_rc=0
+            hit=$(mdfind "$spotlight_query" 2> /dev/null) || mdfind_rc=$?
+            [[ $mdfind_rc -ge 128 ]] && return "$mdfind_rc"
+            hit="${hit%%$'\n'*}"
+        fi
+        [[ -n "$hit" ]] && return 0
+    fi
+
+    # Slow path: walk known app roots. Reads each Info.plist CFBundleIdentifier
+    # and checks for an SMJobBless helper registered under this bundle ID. This
+    # covers the two classes of false positive we saw:
+    #   - App-owned launch agents whose bundle ID Spotlight failed to index
+    #     (e.g. org.keepassxc.KeePassXC from Homebrew) -- issue #732
+    #   - Privileged helpers embedded in a parent .app under
+    #     Contents/Library/LaunchServices/<helper-bundle-id> (e.g. the Adobe
+    #     ARMDC helpers shipped inside Adobe Acrobat DC.app) -- issue #733
+
     local -a mapped_app_bundles=()
-    case "$bundle_id" in
-        com.microsoft.autoupdate.helper | com.microsoft.office.licensingV2.helper)
-            mapped_app_bundles=(
-                "com.microsoft.Word"
-                "com.microsoft.Excel"
-                "com.microsoft.Powerpoint"
-                "com.microsoft.Outlook"
-                "com.microsoft.OneNote"
-            )
-            ;;
-    esac
+    if [[ "$bundle_id" == "com.microsoft.autoupdate.helper" || "$bundle_id" =~ ^com\.microsoft\.office\.licensingV[0-9]+\.helper$ ]]; then
+        # Office renumbers its licensing helper (V2, V3, V10+, #2140);
+        # every generation is shared by the same Office apps.
+        mapped_app_bundles=(
+            "com.microsoft.Word"
+            "com.microsoft.Excel"
+            "com.microsoft.Powerpoint"
+            "com.microsoft.Outlook"
+            "com.microsoft.OneNote"
+        )
+    fi
 
     local app_root app info app_bundle
     for app_root in "${_MOLE_BUNDLE_RESOLVER_APP_ROOTS[@]}"; do
-        [[ -d "$app_root" ]] || continue
+        if [[ ! -d "$app_root" ]]; then
+            # Behind a folder this user cannot search, [[ -d ]] also reads
+            # false, and the parent app may sit there: installed or unknown.
+            _mole_bundle_app_root_proven_absent "$app_root" && continue
+            return 0
+        fi
         if [[ $SECONDS -ge $deadline_seconds ]]; then
             return 0
         fi
@@ -138,7 +218,7 @@ bundle_has_installed_app() {
             return 0
         fi
         local app_scan_found_or_unknown=false
-        local app_scan_interrupt_rc=0
+        local -a app_infos=()
         while IFS= read -r -d '' app; do
             [[ $SECONDS -lt $deadline_seconds ]] || {
                 app_scan_found_or_unknown=true
@@ -149,46 +229,145 @@ bundle_has_installed_app() {
                 break
             fi
             info="$app/Contents/Info.plist"
-            [[ -f "$info" ]] || continue
-            local plist_timeout=""
-            plist_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
-                "$deadline_seconds") || {
-                app_scan_found_or_unknown=true
-                break
-            }
-            local plist_probe_rc=0
-            app_bundle=$(run_with_timeout "$plist_timeout" plutil \
-                -extract CFBundleIdentifier raw "$info" 2> /dev/null) || plist_probe_rc=$?
-            if [[ $plist_probe_rc -ne 0 || -z "$app_bundle" ]]; then
-                if [[ $plist_probe_rc -ge 128 ]]; then
-                    app_scan_interrupt_rc=$plist_probe_rc
-                    break
-                fi
-                app_scan_found_or_unknown=true
-                break
+            if [[ ! -f "$info" ]]; then
+                info=$(mole_flat_bundle_info_plist "$app") || continue
             fi
+            app_infos+=("$info")
+        done < "$app_scan_file"
+        rm -f -- "$app_scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
+        [[ "$app_scan_found_or_unknown" == "true" ]] && return 0
+        [[ ${#app_infos[@]} -gt 0 ]] || continue
+
+        # One plutil call reads every Info.plist of this root; a call per app
+        # cost about 10ms, 1.6s per lookup with 150 apps installed. plutil
+        # prints one line per identifier and exits nonzero when any file has
+        # none, which the per-app read also answered as installed or unknown.
+        # A failure, an empty line or a line count that differs stays unknown.
+        local plist_timeout=""
+        plist_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
+            "$deadline_seconds") || return 0
+        local plist_probe_rc=0 app_bundles=""
+        app_bundles=$(run_with_timeout "$plist_timeout" plutil \
+            -extract CFBundleIdentifier raw "${app_infos[@]}" 2> /dev/null) || plist_probe_rc=$?
+        [[ $plist_probe_rc -ge 128 ]] && return "$plist_probe_rc"
+        [[ $plist_probe_rc -eq 0 ]] || return 0
+        local -a app_bundle_list=()
+        while IFS= read -r app_bundle; do
+            app_bundle_list+=("$app_bundle")
+        done <<< "$app_bundles"
+        [[ ${#app_bundle_list[@]} -eq ${#app_infos[@]} ]] || return 0
+        for app_bundle in "${app_bundle_list[@]}"; do
+            [[ -n "$app_bundle" ]] || return 0
             local app_bundle_lower
-            app_bundle_lower=$(printf '%s' "$app_bundle" | /usr/bin/tr '[:upper:]' '[:lower:]')
+            # Pure Bash: a tr pipeline per app cost about 2ms.
+            mole_ascii_lowercase app_bundle_lower "$app_bundle"
             if [[ "$app_bundle_lower" == "$bundle_id_lower" ||
                 -n "$parent_id_lower" && "$app_bundle_lower" == "$parent_id_lower" ]]; then
-                app_scan_found_or_unknown=true
-                break
+                return 0
             fi
             if ((${#mapped_app_bundles[@]} > 0)); then
                 local mapped_bundle
                 for mapped_bundle in "${mapped_app_bundles[@]}"; do
-                    if [[ "$app_bundle" == "$mapped_bundle" ]]; then
-                        app_scan_found_or_unknown=true
-                        break
-                    fi
+                    [[ "$app_bundle" != "$mapped_bundle" ]] || return 0
                 done
-                [[ "$app_scan_found_or_unknown" == "true" ]] && break
             fi
-        done < "$app_scan_file"
-        rm -f -- "$app_scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
-        [[ $app_scan_interrupt_rc -ne 0 ]] && return "$app_scan_interrupt_rc"
-        [[ "$app_scan_found_or_unknown" == "true" ]] && return 0
+        done
     done
 
     return 1
+}
+
+# Batch-extract CFBundleIdentifier from existing Info.plist files while handling
+# mixed chunks that include broken plists or bundles lacking CFBundleIdentifier.
+# Writes one line per input plist path in order to <out_file>; an empty line
+# means that plist was not batch-resolved and callers should fall back per-file.
+_mole_plutil_batch_extract_chunk() {
+    local out_file="$1"
+    local deadline_seconds="$2"
+    shift 2
+    local -a chunk=("$@")
+    local count=${#chunk[@]}
+    [[ $count -gt 0 ]] || return 0
+
+    local raw="" rc=0 plist_timeout=""
+    if [[ -n "$deadline_seconds" ]] && declare -f _mole_timeout_with_deadline > /dev/null 2>&1; then
+        plist_timeout=$(_mole_timeout_with_deadline \
+            "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$deadline_seconds") || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            raw=$(run_with_timeout "$plist_timeout" plutil \
+                -extract CFBundleIdentifier raw "${chunk[@]}" 2> /dev/null) || rc=$?
+        fi
+    else
+        raw=$(plutil -extract CFBundleIdentifier raw "${chunk[@]}" 2> /dev/null) || rc=$?
+    fi
+
+    if declare -f mole_rc_signal > /dev/null 2>&1; then
+        mole_rc_signal "$rc" && return "$rc"
+    elif [[ $rc -ge 128 ]]; then
+        return "$rc"
+    fi
+
+    # Chunk timeout: bisect when more than one plist remains so a shared
+    # MOLE_TIMEOUT_QUICK_DETECT_SEC budget does not mark every sibling unknown.
+    if declare -f mole_rc_timeout > /dev/null 2>&1 && mole_rc_timeout "$rc"; then
+        if ((count > 1)); then
+            local half=$((count / 2))
+            _mole_plutil_batch_extract_chunk "$out_file" "$deadline_seconds" \
+                "${chunk[@]:0:$half}" || return $?
+            _mole_plutil_batch_extract_chunk "$out_file" "$deadline_seconds" \
+                "${chunk[@]:$half}" || return $?
+            return 0
+        fi
+        return "$rc"
+    fi
+
+    if [[ $rc -eq 0 ]]; then
+        local -a values=()
+        local val="" valid=true
+        while IFS= read -r val || [[ -n "$val" ]]; do
+            if [[ -z "$val" || "$val" == *": Could not extract value"* ]]; then
+                valid=false
+                break
+            fi
+            values+=("$val")
+        done <<< "$raw"
+        if [[ "$valid" == true && ${#values[@]} -eq $count ]]; then
+            printf '%s\n' "${values[@]}" >> "$out_file" || return 1
+            return 0
+        fi
+    fi
+
+    if ((count >= 4)); then
+        local half=$((count / 2))
+        _mole_plutil_batch_extract_chunk "$out_file" "$deadline_seconds" \
+            "${chunk[@]:0:$half}" || return $?
+        _mole_plutil_batch_extract_chunk "$out_file" "$deadline_seconds" \
+            "${chunk[@]:$half}" || return $?
+        return 0
+    fi
+
+    local i=0
+    while ((i < count)); do
+        printf '\n' >> "$out_file" || return 1
+        i=$((i + 1))
+    done
+    return 0
+}
+
+_mole_plutil_batch_extract_cfbundle_ids() {
+    local out_file="$1"
+    local deadline_seconds="$2"
+    shift 2
+    : > "$out_file" || return 1
+    [[ $# -gt 0 ]] || return 0
+
+    local -a all_plists=("$@")
+    local total=${#all_plists[@]}
+    local start=0 chunk_size=32
+    while ((start < total)); do
+        _mole_plutil_batch_extract_chunk "$out_file" "$deadline_seconds" \
+            "${all_plists[@]:$start:$chunk_size}" || return $?
+        start=$((start + chunk_size))
+    done
+    return 0
 }

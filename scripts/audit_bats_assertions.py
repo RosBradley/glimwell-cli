@@ -51,14 +51,15 @@ def is_bare_negation(statement: str) -> bool:
     return statement.startswith("! ") and "||" not in statement
 
 
-def scan_quotes(line: str, open_quotes: tuple[str, ...]) -> tuple[str, ...]:
-    """Return the quoting still open after `line`, innermost last.
+def scan_quotes(line: str, open_quotes: tuple[str, ...]) -> tuple[tuple[str, ...], str]:
+    """Return open quotes (innermost last) and the line without its comment.
 
     Each entry is a quote (`'`, `$'`, `"`) or a command substitution (`$(`),
     which starts a fresh unquoted context inside double quotes.
     """
     stack = list(open_quotes)
     index = 0
+    word_start = 0
     while index < len(line):
         char = line[index]
         top = stack[-1] if stack else ""
@@ -80,7 +81,10 @@ def scan_quotes(line: str, open_quotes: tuple[str, ...]) -> tuple[str, ...]:
                 index += 1
         elif char == "\\":
             index += 1
-        elif char == "#" and (index == 0 or line[index - 1].isspace()):
+        elif char in " \t":
+            # Escaped whitespace belongs to the current word.
+            word_start = index + 1
+        elif char == "#" and index == word_start:
             break
         elif line.startswith("$'", index):
             stack.append("$'")
@@ -95,7 +99,7 @@ def scan_quotes(line: str, open_quotes: tuple[str, ...]) -> tuple[str, ...]:
         elif top and char == ")":
             stack.pop()
         index += 1
-    return tuple(stack)
+    return tuple(stack), line[:index].rstrip()
 
 
 class Body:
@@ -140,8 +144,8 @@ class Body:
 
         if not self.buffer:
             self.buffer_start = number
+        self.quote, stripped = scan_quotes(stripped, self.quote)
         self.buffer.append(stripped)
-        self.quote = scan_quotes(stripped, self.quote)
         heredoc = HEREDOC.search(stripped)
         if heredoc:
             # The heredoc body starts on the next line even when the command
@@ -172,6 +176,7 @@ class Body:
 def inspect_file(path: Path) -> list[tuple[int, str]]:
     findings: list[tuple[int, str]] = []
     body: Body | None = None
+    header = 0
 
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         if body is not None and body.terminator:
@@ -180,6 +185,7 @@ def inspect_file(path: Path) -> list[tuple[int, str]]:
         if TEST_START.match(raw):
             if body is not None:
                 findings.append((number, "unparsed"))
+            header = number
             body = Body(shell_heredoc=False)
             continue
         if body is None:
@@ -189,12 +195,16 @@ def inspect_file(path: Path) -> list[tuple[int, str]]:
             body = None
             continue
         body.feed(number, raw, findings)
+    # At EOF there is no next test header to expose a lost closing brace.
+    if body is not None:
+        findings.append((header, "unclosed"))
     return sorted(findings)
 
 
 MESSAGES = {
     "bracket": "bare [[ ]] before the last statement never fails on bash 3.2; append '|| return 1', or '|| exit 1' in a heredoc script",
     "arithmetic": "bare (( )) comparison before the last statement never fails on bash 3.2; append '|| return 1', or '|| exit 1' in a heredoc script",
+    "unclosed": "this test never closed before the end of the file",
     "unparsed": "the previous test never closed; an unbalanced quote, heredoc, or function body hid it from this audit",
     "negation": "bare '! cmd' before the last statement never fails; append '|| return 1', or '|| exit 1' in a heredoc script",
 }

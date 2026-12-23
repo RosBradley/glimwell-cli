@@ -52,6 +52,20 @@ WINDOWS_SOURCES = {
 }
 
 
+def command_segments(snippet: str):
+    """Split shell chains while leaving quoted or escaped separators alone."""
+    start = 0
+    for match in re.finditer(r"""\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)#|&&|\|\|?|;""", snippet):
+        token = match.group()
+        if token == "#":
+            yield snippet[start:match.start()]
+            return
+        if token in {"&&", "||", "|", ";"}:
+            yield snippet[start:match.start()]
+            start = match.end()
+    yield snippet[start:]
+
+
 def mo_commands(text: str) -> list[tuple[int, str, list[str]]]:
     """Return (line, command, flags) for every `mo ...` invocation in Markdown."""
     found: list[tuple[int, str, list[str]]] = []
@@ -61,7 +75,7 @@ def mo_commands(text: str) -> list[tuple[int, str, list[str]]]:
             in_block = not in_block
             continue
         snippets = [line.strip()] if in_block else INLINE_CODE.findall(line)
-        for snippet in snippets:
+        for snippet in (part for code in snippets for part in command_segments(code)):
             # mo(?![\w-]) keeps "mole" and "mo-foo" from counting as commands.
             # Glimwell: its skill names the same commands as `glimwell ...`.
             for match in re.finditer(r"(?:^|[\s(|])(?:mo|glimwell)(?![\w-])((?:\s+\S+)*)", snippet):

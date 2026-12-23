@@ -34,8 +34,10 @@ source "$PROJECT_ROOT/lib/core/common.sh"
 EOF
 }
 
+# Every step runs under the deadline, so it leaves room for the ones that must
+# finish on a busy machine; the stall outlasts it by far.
 run_privileged_trash_deadline_fixture() {
-    run env PROJECT_ROOT="$PROJECT_ROOT" STALL_AT="$1" MOLE_TIMEOUT_DISK_VERIFY_SEC=1 /bin/bash --noprofile --norc <<'EOF'
+    run env PROJECT_ROOT="$PROJECT_ROOT" STALL_AT="$1" MOLE_TIMEOUT_DISK_VERIFY_SEC=3 /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 export HOME="$SANDBOX/home"
 mkdir -p "$HOME/.Trash" "$SANDBOX/bin" "$SANDBOX/victim" "$SANDBOX/stage"
@@ -52,7 +54,7 @@ for arg in "$@"; do
     case "$arg" in /*) [[ "$arg" == "$SANDBOX/"* ]] || exit 98 ;; esac
 done
 printf '%s %s\n' "$command_name" "$*" >> "$SANDBOX/sudo-trace"
-stall() { /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 5;'; }
+stall() { /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 7;'; }
 case "$command_name" in
     /bin/mv)
         [[ "$STALL_AT" == stage-before ]] && stall
@@ -75,7 +77,7 @@ cat > "$SANDBOX/bin/mv" <<'MOCK'
 [[ "$1" == -n && "$2" == "$SANDBOX/stage/item" && "$3" == "$HOME/.Trash/victim" ]] || exit 97
 printf 'final\n' >> "$SANDBOX/final-trace"
 if [[ "$STALL_AT" == final ]]; then
-    /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 5;'
+    /usr/bin/perl -e '$SIG{TERM} = "IGNORE"; sleep 7;'
 fi
 exec /bin/mv "$@"
 MOCK
@@ -539,6 +541,52 @@ EOF
     [[ -f "$stage/item/data.txt" ]] || return 1
     [[ "$(grep -c "/bin/rm -rf $stage" "$trace" 2> /dev/null || true)" -eq 0 ]] || return 1
     [[ "$(grep -c "/bin/mv $stage/item $victim" "$trace" 2> /dev/null || true)" -eq 0 ]]
+}
+
+@test "sudo Trash falls back to staging directory chown when payload chown returns EPERM (#2505)" {
+    local victim="$SANDBOX/QianwenIME.app"
+    local fake_home="$SANDBOX/home"
+    local stage="$SANDBOX/stage-ime-eperm"
+    local trace="$SANDBOX/ime-eperm-sudo.log"
+
+    mkdir -p "$fake_home" "$victim/Contents"
+    printf 'ime' > "$victim/Contents/Info.plist"
+    # shellcheck disable=SC2016 # The executable resolves only sandbox paths at runtime.
+    mole_test_fake_command sudo '
+[[ "${1:-}" == -n ]] && shift
+command_name="$1"
+shift
+for arg in "$@"; do
+    case "$arg" in /*) [[ "$arg" == "$SANDBOX/"* ]] || exit 97 ;; esac
+done
+printf "%s %s\n" "$command_name" "$*" >> "$SANDBOX/ime-eperm-sudo.log"
+if [[ "$command_name" == "/usr/sbin/chown" && "${1:-}" == "-Rhx" ]]; then
+    echo "chown: Operation not permitted" >&2
+    exit 1
+fi
+"$command_name" "$@"'
+
+    run /bin/bash --noprofile --norc <<EOF
+$(prelude)
+unset MOLE_TEST_TRASH_DIR
+unset MOLE_TEST_NO_AUTH
+export MOLE_DELETE_MODE=trash
+export HOME="$fake_home"
+_mole_privileged_path_has_mutable_ancestor() { return 1; }
+_mole_create_privileged_trash_stage() {
+    mkdir -p "$stage"
+    printf '%s\n' "$stage"
+}
+mole_delete "$victim" true
+EOF
+
+    [ "$status" -eq 0 ]
+    [[ ! -e "$victim" ]] || return 1
+    [[ -f "$fake_home/.Trash/QianwenIME.app/Contents/Info.plist" ]] || return 1
+    [[ ! -d "$stage" ]] || return 1
+    [[ "$(grep -c '^/usr/sbin/chown -Rhx ' "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
+    [[ "$(grep -c "^/usr/sbin/chown [0-9]*:[0-9]* $stage\$" "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
+    [[ "$(grep -c "^/bin/rmdir $stage\$" "$trace" 2> /dev/null || true)" -eq 1 ]] || return 1
 }
 
 @test "privileged Trash staging never uses world-writable Library Caches" {
@@ -1132,6 +1180,27 @@ EOF
     grep -Fq "] [clean] SKIPPED $victim (protected)" "$oplog" || { cat "$oplog"; return 1; }
 }
 
+@test "a read-only log directory reports only the audit warning during preview" {
+    local preview_home="$SANDBOX/preview-home"
+    local logs="$preview_home/Library/Logs/mole"
+    mkdir -p "$logs"
+    chmod 0500 "$logs"
+
+    run env HOME="$preview_home" MOLE_DRY_RUN=1 MO_NO_OPLOG=0 /bin/bash --noprofile --norc <<EOF
+$(prelude)
+log_operation_session_start clean
+log_operation clean SKIPPED /tmp/preview
+log_operation_session_end clean 0 0
+EOF
+
+    chmod 0700 "$logs"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "${#lines[@]}" -eq 1 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"audit log unavailable"*"operations.log"* ]] || return 1
+    [ ! -e "$logs/mole.log" ]
+    [ ! -e "$logs/operations.log" ]
+}
+
 @test "an unwritable operations.log warns once instead of failing silently" {
     local oplog_home="$SANDBOX/readonly-oplog-home"
     mkdir -p "$oplog_home/Library/Logs/mole"
@@ -1152,6 +1221,447 @@ EOF
     warn_count=$(printf '%s\n' "$output" | grep -c "audit log unavailable" || true)
     [ "$warn_count" = "1" ] || { echo "$output"; return 1; }
     [[ ! -s "$oplog_home/Library/Logs/mole/operations.log" ]] || return 1
+}
+
+@test "rotate_log_once rotates deletions.log over 5MB without eagerly creating it" {
+    local rot_home="$SANDBOX/rot-home"
+    mkdir -p "$rot_home"
+
+    # Absent audit logs must not be created eagerly on module load; the first
+    # operation write creates operations.log at 0600.
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$rot_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ ! -e "$rot_home/Library/Logs/mole/deletions.log" ]] || return 1
+    [[ ! -e "$rot_home/Library/Logs/mole/operations.log" ]] || return 1
+
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$rot_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+log_operation clean REMOVED /tmp/first-op 1KB
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(/usr/bin/stat -f%Lp "$rot_home/Library/Logs/mole/operations.log")" = "600" ] || return 1
+
+    # Oversized MOLE_DELETE_LOG (> 5MB) rotates to .old on load with 0600 perms
+    # and does not eagerly recreate a 0-byte active file before the next write.
+    local custom_log="$SANDBOX/custom/deletions.log"
+    mkdir -p "$(dirname "$custom_log")"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$custom_log"
+    else
+        truncate -s 5300k "$custom_log"
+    fi
+    chmod 0644 "$custom_log"
+
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$rot_home" MOLE_DELETE_LOG="$custom_log" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -s "${custom_log}.old" ]] || return 1
+    [[ ! -e "$custom_log" ]] || return 1
+    [ "$(/usr/bin/stat -f%Lp "${custom_log}.old")" = "600" ] || return 1
+
+    # Custom MOLE_DELETE_LOG overridden after rotate_log_once still rotates once
+    # before writing the first deletion row.
+    local late_log="$SANDBOX/late/deletions.log"
+    local victim="$SANDBOX/late-victim"
+    mkdir -p "$(dirname "$late_log")"
+    : > "$victim"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$late_log"
+    else
+        truncate -s 5300k "$late_log"
+    fi
+    chmod 0644 "$late_log"
+
+    run env HOME="$rot_home" MOLE_LOG_ROTATED=1 MOLE_DELETE_LOG="$late_log" \
+        MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc <<EOF
+set -euo pipefail
+source "\$PROJECT_ROOT/lib/core/common.sh"
+mole_delete "$victim"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -s "${late_log}.old" ]] || return 1
+    [ "$(/usr/bin/stat -f%Lp "${late_log}.old")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$late_log")" = "600" ] || return 1
+    grep -Fq "$victim" "$late_log"
+}
+
+@test "audit logs keep 0600 permissions without making read-only logs writable" {
+    local perm_home="$SANDBOX/perm-home"
+    local log_dir="$perm_home/Library/Logs/mole"
+    mkdir -p "$log_dir"
+
+    # Pre-existing 0644 logs and .old copies lose group/other bits on load.
+    printf 'legacy-op\n' > "$log_dir/operations.log"
+    printf 'legacy-op-old\n' > "$log_dir/operations.log.old"
+    printf '2026-05-24T10:00:00+0000\tpermanent\t1\tok\t/tmp/a\n' > "$log_dir/deletions.log"
+    printf '2026-05-24T09:00:00+0000\tpermanent\t1\tok\t/tmp/b\n' > "$log_dir/deletions.log.old"
+    chmod 0644 "$log_dir/operations.log" "$log_dir/operations.log.old" \
+        "$log_dir/deletions.log" "$log_dir/deletions.log.old"
+
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$perm_home" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(/usr/bin/stat -f%Lp "$log_dir/operations.log")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$log_dir/operations.log.old")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$log_dir/deletions.log")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$log_dir/deletions.log.old")" = "600" ] || return 1
+
+    # Fresh deletions.log created by mole_delete and recreated operations.log
+    # after removal (including via >> under umask 022 when removed right before
+    # append) both come back at 0600.
+    local fresh_del="$SANDBOX/fresh/deletions.log"
+    local victim="$SANDBOX/perm-victim"
+    : > "$victim"
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$perm_home" MOLE_DELETE_LOG="$fresh_del" \
+        MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc <<EOF
+set -euo pipefail
+umask 022
+source "\$PROJECT_ROOT/lib/core/common.sh"
+rm -f "\$OPERATIONS_LOG_FILE"
+log_operation clean REMOVED /tmp/recreated 1KB
+# Simulate rotation removing operations.log between prepare and >> append.
+_mole_prepare_log_append() { rm -f "\$1"; }
+log_operation clean REMOVED /tmp/raced-line 1KB
+[[ "\$(/usr/bin/stat -f%Lp "\$OPERATIONS_LOG_FILE")" == "600" ]] || exit 1
+log_operation_session_start clean
+[[ "\$(/usr/bin/stat -f%Lp "\$OPERATIONS_LOG_FILE")" == "600" ]] || exit 1
+mole_delete "$victim"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(/usr/bin/stat -f%Lp "$log_dir/operations.log")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$fresh_del")" = "600" ] || return 1
+
+    # A read-only 0444 deletions.log loses group/other bits (0400) without
+    # becoming writable, so mole_delete still surfaces a warning once.
+    local ro_del="$SANDBOX/ro-deletions.log"
+    local ro_victim="$SANDBOX/ro-victim"
+    : > "$ro_del"
+    : > "$ro_victim"
+    chmod 0444 "$ro_del"
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$perm_home" MOLE_DELETE_LOG="$ro_del" \
+        MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc <<EOF
+set -euo pipefail
+source "\$PROJECT_ROOT/lib/core/common.sh"
+mole_delete "$ro_victim"
+EOF
+    local ro_mode
+    ro_mode=$(/usr/bin/stat -f%Lp "$ro_del")
+    chmod 0644 "$ro_del"
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$ro_mode" = "400" ] || return 1
+    [[ ! -s "$ro_del" ]] || return 1
+    local warn_count
+    warn_count=$(printf '%s\n' "$output" | grep -c "audit log unavailable" || true)
+    [ "$warn_count" = "1" ]
+}
+
+@test "audit log appends avoid subshell forks once log files exist" {
+    local perf_home="$SANDBOX/hot-log-home"
+    local log_dir="$perf_home/Library/Logs/mole"
+    local del_log="$log_dir/deletions.log"
+    local trace="$SANDBOX/hot-log-subshell.trace"
+    mkdir -p "$log_dir"
+
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$perf_home" MOLE_DELETE_LOG="$del_log" \
+        HOT_TRACE="$trace" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+umask 022
+source "$PROJECT_ROOT/lib/core/common.sh"
+
+# First writes create absent audit logs at 0600 without mutating caller umask.
+append_log_line "$OPERATIONS_LOG_FILE" "[2026-05-24 10:00:00] [clean] REMOVED /tmp/first (1KB)"
+_mole_delete_log "trash" "1" "ok" "/tmp/first"
+[[ "$(/usr/bin/stat -f%Lp "$OPERATIONS_LOG_FILE")" == "600" ]] || exit 1
+[[ "$(/usr/bin/stat -f%Lp "$MOLE_DELETE_LOG")" == "600" ]] || exit 1
+[[ "$(umask)" == "0022" ]] || exit 1
+
+# Wrap printf and umask to catch any subshell fork or umask call on the hot path.
+printf() {
+    if [[ $BASH_SUBSHELL -gt 0 ]]; then
+        builtin printf 'printf:%s\n' "$BASH_SUBSHELL" >> "$HOT_TRACE"
+    fi
+    builtin printf "$@"
+}
+umask() {
+    builtin printf 'umask:%s\n' "$BASH_SUBSHELL" >> "$HOT_TRACE"
+    builtin umask "$@"
+}
+
+append_log_line "$OPERATIONS_LOG_FILE" "[2026-05-24 10:00:01] [clean] REMOVED /tmp/second (1KB)"
+append_log_lines "$OPERATIONS_LOG_FILE" \
+    "[2026-05-24 10:00:02] [clean] REMOVED /tmp/third (1KB)" \
+    "[2026-05-24 10:00:03] [clean] REMOVED /tmp/fourth (1KB)"
+_mole_delete_log "trash" "2" "ok" "/tmp/second"
+[[ ! -e "$HOT_TRACE" ]] || { cat "$HOT_TRACE"; exit 1; }
+grep -Fq "/tmp/second" "$OPERATIONS_LOG_FILE" || exit 1
+grep -Fq "/tmp/fourth" "$OPERATIONS_LOG_FILE" || exit 1
+grep -Fq "/tmp/second" "$MOLE_DELETE_LOG" || exit 1
+
+# Removing either log right before append falls back to umask 077 -> 0600 once
+# per missing file (without double-forking or mutating the caller umask).
+rm -f "$OPERATIONS_LOG_FILE" "$MOLE_DELETE_LOG"
+append_log_lines "$OPERATIONS_LOG_FILE" "[2026-05-24 10:00:04] [clean] REMOVED /tmp/recreated (1KB)"
+_mole_delete_log "trash" "3" "ok" "/tmp/recreated"
+[[ "$(/usr/bin/stat -f%Lp "$OPERATIONS_LOG_FILE")" == "600" ]] || exit 1
+[[ "$(/usr/bin/stat -f%Lp "$MOLE_DELETE_LOG")" == "600" ]] || exit 1
+[[ "$(grep -c '^umask:1$' "$HOT_TRACE")" == "2" ]] || { cat "$HOT_TRACE"; exit 1; }
+[[ "$(builtin umask)" == "0022" ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    grep -Fq "/tmp/recreated" "$log_dir/operations.log" || return 1
+    grep -Fq "/tmp/recreated" "$del_log"
+}
+
+@test "audit log rotation skips directory or symlink .old targets and oversized read-only logs" {
+    local guard_home="$SANDBOX/guard-home"
+    mkdir -p "$guard_home/Library/Logs/mole"
+
+    # Directory at .old must not swallow the rotated log via mv into dir.
+    local dir_old_log="$SANDBOX/dir-old/deletions.log"
+    mkdir -p "$(dirname "$dir_old_log")" "${dir_old_log}.old"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$dir_old_log"
+    else
+        truncate -s 5300k "$dir_old_log"
+    fi
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$guard_home" MOLE_DELETE_LOG="$dir_old_log" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -d "${dir_old_log}.old" ]] || return 1
+    [[ ! -e "${dir_old_log}.old/deletions.log" ]] || return 1
+    [[ -s "$dir_old_log" ]] || return 1
+
+    # Symlink at .old must not be replaced or have its target modified.
+    local sym_old_log="$SANDBOX/sym-old/deletions.log"
+    local decoy_old="$SANDBOX/decoy-old.txt"
+    mkdir -p "$(dirname "$sym_old_log")"
+    printf 'keep\n' > "$decoy_old"
+    chmod 0644 "$decoy_old"
+    ln -s "$decoy_old" "${sym_old_log}.old"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$sym_old_log"
+    else
+        truncate -s 5300k "$sym_old_log"
+    fi
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$guard_home" MOLE_DELETE_LOG="$sym_old_log" PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ -L "${sym_old_log}.old" ]] || return 1
+    [ "$(cat "$decoy_old")" = "keep" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$decoy_old")" = "644" ] || return 1
+
+    # Oversized 0444 logs must not rotate into a fresh writable 0600 file.
+    local ro_home="$SANDBOX/oversized-ro-home"
+    local ro_oplog="$ro_home/Library/Logs/mole/operations.log"
+    local ro_dellog="$ro_home/Library/Logs/mole/deletions.log"
+    local ro_victim="$SANDBOX/oversized-ro-victim"
+    mkdir -p "$ro_home/Library/Logs/mole"
+    : > "$ro_victim"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$ro_oplog"
+        mkfile -n 5300k "$ro_dellog"
+    else
+        truncate -s 5300k "$ro_oplog"
+        truncate -s 5300k "$ro_dellog"
+    fi
+    local orig_op_size orig_del_size
+    orig_op_size=$(/usr/bin/stat -f%z "$ro_oplog")
+    orig_del_size=$(/usr/bin/stat -f%z "$ro_dellog")
+    chmod 0444 "$ro_oplog" "$ro_dellog"
+
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$ro_home" MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" \
+        MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << EOF
+set -euo pipefail
+source "\$PROJECT_ROOT/lib/core/common.sh"
+log_operation clean REMOVED /tmp/must-fail 1KB
+mole_delete "$ro_victim"
+EOF
+    local ro_op_mode ro_del_mode after_op_size after_del_size
+    ro_op_mode=$(/usr/bin/stat -f%Lp "$ro_oplog")
+    ro_del_mode=$(/usr/bin/stat -f%Lp "$ro_dellog")
+    after_op_size=$(/usr/bin/stat -f%z "$ro_oplog")
+    after_del_size=$(/usr/bin/stat -f%z "$ro_dellog")
+    chmod 0644 "$ro_oplog" "$ro_dellog"
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ ! -e "${ro_oplog}.old" ]] || return 1
+    [[ ! -e "${ro_dellog}.old" ]] || return 1
+    [ "$ro_op_mode" = "400" ] || return 1
+    [ "$ro_del_mode" = "400" ] || return 1
+    [ "$after_op_size" = "$orig_op_size" ] || return 1
+    [ "$after_del_size" = "$orig_del_size" ] || return 1
+    local warn_count
+    warn_count=$(printf '%s\n' "$output" | grep -c "audit log unavailable" || true)
+    [ "$warn_count" = "1" ]
+}
+
+@test "audit log writers refuse symlinked deletions.log and operations.log" {
+    local sym_home="$SANDBOX/sym-log-home"
+    local log_dir="$sym_home/Library/Logs/mole"
+    mkdir -p "$log_dir"
+
+    local op_target="$SANDBOX/op-decoy.txt"
+    local del_target="$SANDBOX/del-decoy.txt"
+    printf 'op-keep\n' > "$op_target"
+    printf 'del-keep\n' > "$del_target"
+    chmod 0644 "$op_target" "$del_target"
+    ln -s "$op_target" "$log_dir/operations.log"
+    ln -s "$del_target" "$log_dir/deletions.log"
+
+    local victim="$SANDBOX/sym-victim"
+    : > "$victim"
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$sym_home" MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" \
+        MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << EOF
+set -euo pipefail
+source "\$PROJECT_ROOT/lib/core/common.sh"
+log_operation clean REMOVED /tmp/should-not-write 1KB
+mole_delete "$victim"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(cat "$op_target")" = "op-keep" ] || return 1
+    [ "$(cat "$del_target")" = "del-keep" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$op_target")" = "644" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "$del_target")" = "644" ] || return 1
+    [[ "$output" == *"audit log unavailable"* ]] || return 1
+
+    # Dangling symlink for MOLE_DELETE_LOG must not create its target.
+    local dangling_link="$SANDBOX/dangling-deletions.log"
+    local dangling_target="$SANDBOX/never-created.log"
+    ln -s "$dangling_target" "$dangling_link"
+    local victim2="$SANDBOX/sym-victim-2"
+    : > "$victim2"
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH \
+        HOME="$sym_home" MOLE_DELETE_LOG="$dangling_link" \
+        MOLE_TEST_TRASH_DIR="$MOLE_TEST_TRASH_DIR" MOLE_TEST_NO_AUTH=1 PROJECT_ROOT="$PROJECT_ROOT" \
+        /bin/bash --noprofile --norc << EOF
+set -euo pipefail
+source "\$PROJECT_ROOT/lib/core/common.sh"
+mole_delete "$victim2"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ ! -e "$dangling_target" ]] || return 1
+    [[ "$output" == *"audit log unavailable"* ]]
+}
+
+@test "audit log rotation replaces a read-only 0400 .old archive on a PTY without hanging" {
+    local pty_home="$SANDBOX/pty-rot-home"
+    local log_dir="$pty_home/Library/Logs/mole"
+    mkdir -p "$log_dir"
+    local del_log="$log_dir/deletions.log"
+    printf 'older\n' > "${del_log}.old"
+    chmod 0400 "${del_log}.old"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$del_log"
+    else
+        truncate -s 5300k "$del_log"
+    fi
+    local expected_size
+    expected_size=$(/usr/bin/stat -f%z "$del_log")
+
+    run env HOME="$pty_home" PROJECT_ROOT="$PROJECT_ROOT" python3 - << 'PY'
+import os
+import pty
+import subprocess
+
+env = dict(os.environ)
+env.pop("MOLE_LOG_ROTATED", None)
+env.pop("_MOLE_DELETE_LOG_ROTATED_PATH", None)
+env.pop("MOLE_DELETE_LOG", None)
+master, slave = pty.openpty()
+try:
+    proc = subprocess.Popen(
+        ["/bin/bash", "--noprofile", "--norc", "-c", 'source "$PROJECT_ROOT/lib/core/common.sh"'],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=env,
+    )
+    os.close(slave)
+    slave = -1
+    rc = proc.wait(timeout=10)
+    assert rc == 0, rc
+finally:
+    if slave >= 0:
+        os.close(slave)
+    os.close(master)
+PY
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ ! -e "$del_log" ]] || return 1
+    [ "$(/usr/bin/stat -f%z "${del_log}.old")" = "$expected_size" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "${del_log}.old")" = "600" ]
+}
+
+@test "concurrent audit log rotation preserves the rotated .old archive" {
+    local conc_home="$SANDBOX/conc-rot-home"
+    local log_dir="$conc_home/Library/Logs/mole"
+    mkdir -p "$log_dir"
+    local op_log="$log_dir/operations.log"
+    local del_log="$log_dir/deletions.log"
+    if command -v mkfile > /dev/null 2>&1; then
+        mkfile -n 5300k "$op_log"
+        mkfile -n 5300k "$del_log"
+    else
+        truncate -s 5300k "$op_log"
+        truncate -s 5300k "$del_log"
+    fi
+    local expected_op_size expected_del_size
+    expected_op_size=$(/usr/bin/stat -f%z "$op_log")
+    expected_del_size=$(/usr/bin/stat -f%z "$del_log")
+
+    # Simulate two processes passing the size check together: because rotation
+    # never recreates a 0-byte replacement file, the loser hits ENOENT instead
+    # of overwriting the 5300k .old archive with an empty file.
+    run env -u MOLE_LOG_ROTATED -u _MOLE_DELETE_LOG_ROTATED_PATH -u MOLE_DELETE_LOG \
+        HOME="$conc_home" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+(source "$PROJECT_ROOT/lib/core/common.sh") &
+p1=$!
+(source "$PROJECT_ROOT/lib/core/common.sh") &
+p2=$!
+(source "$PROJECT_ROOT/lib/core/common.sh") &
+p3=$!
+wait "$p1" "$p2" "$p3"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [ "$(/usr/bin/stat -f%z "${op_log}.old")" = "$expected_op_size" ] || return 1
+    [ "$(/usr/bin/stat -f%z "${del_log}.old")" = "$expected_del_size" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "${op_log}.old")" = "600" ] || return 1
+    [ "$(/usr/bin/stat -f%Lp "${del_log}.old")" = "600" ]
 }
 
 @test "a test without its own HOME never runs against the account home" {
@@ -1495,6 +2005,57 @@ fi
 [[ -z "$_MOLE_PATH_SNAPSHOT_PARENT" && -z "$_MOLE_PATH_SNAPSHOT_PARENT_ID" && -z "$_MOLE_PATH_SNAPSHOT_TARGET_ID" ]] || exit 1
 EOF
     [ "$status" -eq 0 ]
+}
+
+@test "mole_delete refuses directory swaps at the end of sizing before sink dispatch" {
+    local kind victim
+    for kind in unchanged symlink directory; do
+        victim="$SANDBOX/$kind"
+        mkdir "$victim" || return 1
+        printf 'original\n' > "$victim/data" || return 1
+
+        run /bin/bash --noprofile --norc -s -- "$PROJECT_ROOT" "$victim" "$kind" <<'EOF'
+set -euo pipefail
+source "$1/lib/core/common.sh"
+victim=$2
+kind=$3
+expected=$(mole_deletion_identity "$victim")
+get_path_size_kb() {
+    printf '17\n'
+    [[ "$kind" != unchanged ]] || return 0
+    mv "$1" "$1.original" || return 1
+    if [[ "$kind" == symlink ]]; then
+        ln -s "$1.original" "$1"
+    else
+        mkdir "$1" || return 1
+        printf 'replacement\n' > "$1/data" || return 1
+        # Keep the timestamp identical so only the inode distinguishes the directories.
+        touch -r "$1.original" "$1"
+    fi
+}
+safe_remove() { echo directory >> "$victim.sinks"; }
+safe_remove_symlink() { echo symlink >> "$victim.sinks"; }
+_mole_move_to_trash() { echo trash >> "$victim.sinks"; }
+
+export MOLE_DELETE_MODE=permanent
+mole_delete "$victim" false "$expected"
+EOF
+        if [[ "$kind" == unchanged ]]; then
+            [ "$status" -eq 0 ] || return 1
+            [ "$(cat "$victim.sinks")" = directory ] || return 1
+            continue
+        fi
+        [ "$status" -eq 1 ] || return 1
+        grep -Fq $'\tpermanent\t17\tidentity-changed\t'"$victim" "$MOLE_DELETE_LOG" || return 1
+        [ ! -e "$victim.sinks" ] || return 1
+        [ "$(cat "$victim.original/data")" = original ] || return 1
+        if [[ "$kind" == symlink ]]; then
+            [ "$(readlink "$victim")" = "$victim.original" ] || return 1
+        else
+            [ ! -L "$victim" ] || return 1
+            [ "$(cat "$victim/data")" = replacement ] || return 1
+        fi
+    done
 }
 
 @test "mole_delete never binds a replacement installed during identity snapshot" {

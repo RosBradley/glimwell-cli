@@ -21,7 +21,13 @@ readonly MOLE_ERR_OWNER_UNVERIFIED=16
 readonly MOLE_ERR_APP_REAPPEARED=17
 
 # Ensure dependencies are loaded
-_MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+    _mole_src="${BASH_SOURCE[0]}"
+    _mole_dir="${_mole_src%/*}"
+    [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+    _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+    unset _mole_src _mole_dir
+fi
 if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
     # shellcheck source=lib/core/base.sh
     source "$_MOLE_CORE_DIR/base.sh"
@@ -243,7 +249,11 @@ _mole_user_cache_scope() {
     # stay outside this gate; they have their own process probes. The separator
     # is excluded so the caller can split this Bash-3.2-compatible record.
     [[ "$component" == *.* && "$component" != .* && "$component" != *"|"* ]] || return 1
-    printf '%s|%s\n' "$component" "$scope_type"
+    if [[ $# -gt 1 ]]; then
+        printf -v "$2" '%s|%s' "$component" "$scope_type"
+    else
+        printf '%s|%s\n' "$component" "$scope_type"
+    fi
     return 0
 }
 
@@ -286,9 +296,14 @@ _mole_is_user_cache_sqlite_family_path() {
 # do: `brew fetch` writes `<sha>--<name>.incomplete` and holds it open for the
 # length of the transfer, and a blanket sweep of that directory deleted six
 # in-flight cask downloads out from under a running fetch (#1594).
+# electron-updater writes `temp-<name>` (or `<n>-temp-<name>` on retry) under
+# `~/Library/Caches/<app>-updater/pending/` and renames it on completion;
+# sweeping that directory mid-transfer lets POSIX writes finish on the unlinked
+# descriptor and then fails the final rename with ENOENT.
 _mole_is_incomplete_download_path() {
     local downloads_root="${HOME%/}/Downloads"
     local brew_downloads="${HOME%/}/Library/Caches/Homebrew/downloads"
+    local caches_root="${HOME%/}/Library/Caches"
     local path="$1"
     case "$path" in
         "$downloads_root"/*.download | "$downloads_root"/*.crdownload | "$downloads_root"/*.part)
@@ -297,8 +312,99 @@ _mole_is_incomplete_download_path() {
         "$brew_downloads"/*.incomplete)
             [[ "${path#"$brew_downloads"/}" != */* ]]
             ;;
+        "$caches_root"/*-updater/pending/*temp-*)
+            local rel="${path#"$caches_root"/}"
+            local cache_dir="${rel%%/*}"
+            local after_cache="${rel#*/}"
+            local file="${after_cache#pending/}"
+            [[ "$cache_dir" != "-updater" && "$after_cache" == pending/* && "$file" != */* ]] || return 1
+            [[ "$file" == temp-* || "$file" =~ ^[0-9]+-temp- ]]
+            ;;
         *) return 1 ;;
     esac
+}
+
+# Return 0 when path is a non-symlinked electron-updater cache root
+# (`~/Library/Caches/<app>-updater`) or its `pending/` subdirectory.
+_mole_is_electron_updater_cache_dir() {
+    local caches_root="${HOME%/}/Library/Caches"
+    local path="${1%/}"
+    case "$path" in
+        "$caches_root"/*-updater)
+            local name="${path#"$caches_root"/}"
+            [[ "$name" != "-updater" && "$name" != */* && -d "$path" && ! -L "$path" ]]
+            ;;
+        "$caches_root"/*-updater/pending)
+            local rel="${path#"$caches_root"/}"
+            local name="${rel%/pending}"
+            [[ "$name" != "-updater" && "$name" != */* && -d "$path" && ! -L "$path" ]]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Populate the caller's local cache_candidates without letting GLOBIGNORE
+# hide an active transfer or database. Restoring a nonempty GLOBIGNORE can
+# itself enable dotglob, so restore the options outside this variable scope.
+_mole_expand_cache_candidates() {
+    local GLOBIGNORE="" || return 2
+    shopt -u failglob
+    case "$1" in
+        updater) cache_candidates=("$2"/temp-* "$2"/*-temp-*) ;;
+        sqlite)
+            shopt -s dotglob
+            cache_candidates=("$2"/*)
+            ;;
+    esac
+}
+
+_mole_collect_cache_candidates() {
+    local had_dotglob=false had_failglob=false rc=0
+    if shopt -q dotglob; then had_dotglob=true; fi
+    if shopt -q failglob; then had_failglob=true; fi
+    _mole_expand_cache_candidates "$1" "$2" || rc=$?
+    if [[ "$had_dotglob" == true ]]; then shopt -s dotglob; else shopt -u dotglob; fi
+    if [[ "$had_failglob" == true ]]; then shopt -s failglob; fi
+    return "$rc"
+}
+
+# Check whether path is an in-use incomplete download file or an
+# electron-updater cache directory holding an active `pending/temp-*` transfer.
+# Returns: 0 = in use, 1 = idle or no partial download present, 2 = could not
+# tell, >=128 = signal.
+_mole_incomplete_download_open_state() {
+    local path="${1%/}"
+    if _mole_is_incomplete_download_path "$path"; then
+        _mole_paths_have_open_handle "$path"
+        return $?
+    fi
+
+    _mole_is_electron_updater_cache_dir "$path" || return 1
+
+    local pending_dir="$path"
+    case "$path" in
+        */pending) ;;
+        *) pending_dir="$path/pending" ;;
+    esac
+    [[ -d "$pending_dir" && ! -L "$pending_dir" ]] || return 1
+    [[ -r "$pending_dir" ]] || return 2
+
+    local -a cache_candidates=()
+    _mole_collect_cache_candidates updater "$pending_dir" || return $?
+
+    local -a partial_files=()
+    local candidate base
+    if [[ ${#cache_candidates[@]} -gt 0 ]]; then
+        for candidate in "${cache_candidates[@]}"; do
+            [[ -f "$candidate" && ! -L "$candidate" ]] || continue
+            base="${candidate##*/}"
+            [[ "$base" == temp-* || "$base" =~ ^[0-9]+-temp- ]] || continue
+            partial_files[${#partial_files[@]}]="$candidate"
+        done
+    fi
+
+    [[ ${#partial_files[@]} -gt 0 ]] || return 1
+    _mole_paths_have_open_handle "${partial_files[@]}"
 }
 
 _mole_user_cache_sqlite_main_path() {
@@ -326,10 +432,16 @@ _mole_sqlite_family_base_path() {
 # at it, which would make every slowly-measured cache report its owner as live.
 _MOLE_PROCESS_TABLE=""
 _MOLE_PROCESS_TABLE_STATE=""
+_MOLE_PROCESS_TABLE_LOWER=""
+_MOLE_PROCESS_TABLE_LOWER_SRC=""
+_MOLE_PROCESS_TABLE_LOWER_SET=false
 
 _mole_reset_process_snapshot() {
     _MOLE_PROCESS_TABLE=""
     _MOLE_PROCESS_TABLE_STATE=""
+    _MOLE_PROCESS_TABLE_LOWER=""
+    _MOLE_PROCESS_TABLE_LOWER_SRC=""
+    _MOLE_PROCESS_TABLE_LOWER_SET=false
     _MOLE_USER_CACHE_OWNER_STATE_CACHE=""
 }
 
@@ -472,18 +584,31 @@ _mole_user_cache_owner_process_state() {
         return 2
     fi
     local table="$_MOLE_PROCESS_TABLE"
+    if [[ "$_MOLE_PROCESS_TABLE_LOWER_SET" != true || "$_MOLE_PROCESS_TABLE_LOWER_SRC" != "$table" ]]; then
+        if [[ -n "$table" ]]; then
+            # A failed conversion is unknown, not an empty table with no owner.
+            _MOLE_PROCESS_TABLE_LOWER=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$table") || return 2
+        else
+            _MOLE_PROCESS_TABLE_LOWER=""
+        fi
+        _MOLE_PROCESS_TABLE_LOWER_SRC="$table"
+        _MOLE_PROCESS_TABLE_LOWER_SET=true
+    fi
+    local lower_table="$_MOLE_PROCESS_TABLE_LOWER"
 
-    # Feed the table by here-string, never through a pipe. `grep -q` exits on
-    # its first match, and the printf still writing into that closed pipe takes
-    # SIGPIPE, which bash reports as "printf: write error: Broken pipe" on
-    # stderr; during `mo clean` that lands in the middle of the user's output.
+    local lower_owner=""
+    mole_ascii_lowercase lower_owner "$owner"
     local state=1
-    if LC_ALL=C grep -qiF -- "$owner" <<< "$table"; then
+    if [[ -n "$lower_owner" && "$lower_table" == *"$lower_owner"* ]]; then
         state=0
     fi
 
     local leaf="${owner##*.}"
+    local lower_leaf=""
     if [[ $state -eq 1 && -n "$leaf" && "$leaf" != "$owner" && ${#leaf} -ge 4 ]]; then
+        mole_ascii_lowercase lower_leaf "$leaf"
+    fi
+    if [[ $state -eq 1 && -n "$lower_leaf" && "$lower_table" == *"$lower_leaf"* ]]; then
         # "com" is in every reverse-DNS id and corroborates nothing.
         local -a corroborators=()
         local old_ifs="$IFS"
@@ -515,13 +640,16 @@ _mole_user_cache_owner_process_state() {
             # Two passes, so both tokens must land on the SAME line. Materialize
             # the first result instead of piping into a `grep -q`, for the same
             # broken-pipe reason as the substring check above.
-            local leaf_lines=""
+            # grep exits 1 for no match; anything above it is unknown, not idle.
+            local leaf_lines="" grep_rc=0
             leaf_lines=$(LC_ALL=C grep -iE -- \
-                "${boundary_open}${escaped_leaf}${boundary_close}" <<< "$table") || leaf_lines=""
+                "${boundary_open}${escaped_leaf}${boundary_close}" <<< "$table") || grep_rc=$?
+            [[ $grep_rc -le 1 ]] || return 2
             local corroborated_lines=""
             if [[ -n "$leaf_lines" ]]; then
                 corroborated_lines=$(LC_ALL=C grep -iE -- \
-                    "${boundary_open}(${alternation})${boundary_close}" <<< "$leaf_lines") || corroborated_lines=""
+                    "${boundary_open}(${alternation})${boundary_close}" <<< "$leaf_lines") || grep_rc=$?
+                [[ $grep_rc -le 1 ]] || return 2
             fi
             local line
             while IFS= read -r line; do
@@ -907,6 +1035,80 @@ _mole_container_cache_has_open_handle() {
     return 1
 }
 
+# An Electron app that never asks for the single-instance lock writes no
+# SingletonLock (MongoDB Compass 1.53.4 ran without one), but Chromium
+# starts its helpers with --user-data-dir=<userData>. Returns 1 only when
+# pgrep answers that no process names the folder that way; a match, a
+# timeout or any other pgrep failure returns 0, because an unknown owner
+# must not authorize deletion.
+# Only a folder with Code Cache or GPUCache is asked, so the other folders
+# under Application Support cost no process probe. The value must end the
+# command line or be followed by another "--" option, so ".../Foo" is not
+# read out of ".../Foo Bar".
+_app_support_dir_named_by_running_process() {
+    local dir="$1"
+    [[ -d "$dir/Code Cache" || -d "$dir/GPUCache" ]] || return 1
+    local escaped=""
+    escaped=$(_mole_regex_escape "$dir") || return 0
+    [[ -n "$escaped" ]] || return 0
+    local pgrep_rc=0
+    run_with_timeout "$MOLE_TIMEOUT_QUICK_DETECT_SEC" pgrep -f -- \
+        "--user-data-dir=${escaped}( --|\$)" < /dev/null > /dev/null 2>&1 || pgrep_rc=$?
+    [[ $pgrep_rc -eq 1 ]] && return 1
+    # Callers read any non-zero answer as idle, so an interrupt cannot be
+    # returned; record it so the next deletion sink stops the run instead.
+    if mole_rc_signal "$pgrep_rc"; then
+        _mole_record_clean_cancellation "$pgrep_rc" "Application Support owner probe"
+    fi
+    return 0
+}
+
+# Chromium and Electron apps hold <userData>/SingletonLock, a link to
+# "<host>-<pid>", while they run and remove it when they quit, so a live pid
+# means the Code Cache and GPUCache beside it are in use (Docker Desktop,
+# VS Code, T3 Code). Returns 0 while the app runs or the lock cannot be read,
+# 1 when its pid is gone. Without a lock, a running process started with
+# --user-data-dir=<this folder> decides instead. Lives here, not in a clean
+# module, because both the Application Support sweep and the Service Worker
+# cleaner ask it.
+app_support_dir_in_use() {
+    local lock="$1/SingletonLock"
+    if [[ ! -L "$lock" ]]; then
+        _app_support_dir_named_by_running_process "$1"
+        return
+    fi
+    local target="" pid=""
+    target=$(readlink "$lock" 2> /dev/null) || return 0
+    pid="${target##*-}"
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]] || return 0
+    kill -0 "$pid" 2> /dev/null && return 0
+    # kill -0 also fails for a live process another user owns.
+    ps -p "$pid" > /dev/null 2>&1 && return 0
+    return 1
+}
+
+# A Chromium user-data root sits one to three folders below Application
+# Support (Vivaldi, Google/Chrome, Arc/User Data). Returns 0 while a
+# SingletonLock in any of those folders along the path names a live pid or
+# cannot be read, so a browser's own stores are left alone while it runs
+# (Mole Mac ProcessGuard.singletonLockOwner). Paths elsewhere return 1.
+app_support_path_held_by_singleton() {
+    local support="$HOME/Library/Application Support"
+    local rest="${1%/}"
+    case "$rest" in
+        "$support"/?*) rest="${rest#"$support"/}" ;;
+        *) return 1 ;;
+    esac
+    local folder="$support" depth
+    for depth in 1 2 3; do
+        folder="$folder/${rest%%/*}"
+        app_support_dir_in_use "$folder" && return 0
+        [[ "$rest" == */* ]] || break
+        rest="${rest#*/}"
+    done
+    return 1
+}
+
 # Return 0 when deletion must be refused (live owner or open cache handle).
 _mole_should_refuse_live_user_cache_path() {
     local path="$1"
@@ -914,9 +1116,20 @@ _mole_should_refuse_live_user_cache_path() {
     _MOLE_CONTAINER_CACHE_PROBE_PARENT_ID=""
     _MOLE_CONTAINER_CACHE_PROBE_TARGET_ID=""
     local scope=""
-    scope=$(_mole_user_cache_scope "$path") || return 1
+    _mole_user_cache_scope "$path" scope || return 1
     local owner="${scope%%|*}"
     local scope_type="${scope#*|}"
+
+    # When complete lsof visibility is already memoized as unknown, a container
+    # cache handle probe cannot prove idleness, so skip rebuilding the process
+    # table for an existing target that is already guaranteed to be retained.
+    # Never probe _mole_complete_lsof_mode here so its memoization ordering stays intact.
+    if [[ -e "$path" && "$scope_type" == "container" &&
+        "${_MOLE_DEFER_CONTAINER_HANDLE_PROBE:-false}" != "true" &&
+        "${_MOLE_COMPLETE_LSOF_MODE:-}" == "unknown" ]]; then
+        debug_log "Container cache handle not conclusively idle, keep: $path"
+        return 0
+    fi
 
     local process_state=0
     _mole_user_cache_owner_process_state "$owner" || process_state=$?
@@ -961,38 +1174,16 @@ _mole_should_refuse_live_user_cache_path() {
             return 0
         fi
     elif [[ -d "$path" ]]; then
-        # A caller's GLOBIGNORE would silently hide database files from this
-        # glob, which reads as "no SQLite here" and unblocks the delete. Shadow
-        # it with an empty local: bash restores the caller's value AND its
-        # attributes on return, so no manual save, `declare -p` parsing, or
-        # export-state replay is needed. An empty GLOBIGNORE also turns off the
-        # dotglob that bash auto-enables for a non-empty one, so dotglob is set
-        # explicitly below and restored by hand (shopt state is not scoped).
-        # failglob off keeps an empty cache directory yielding a literal that
-        # the -f test drops. Both shopt flags are saved because cleanup helpers
-        # elsewhere in the tree set them without restoring. nullglob is left
-        # alone: either state reaches the same -f filter.
-        local GLOBIGNORE=""
         local candidate open_state family_base seen_base already_seen
-        local restore_dotglob=false
-        local restore_failglob=false
-        local -a sqlite_candidates=()
+        local -a cache_candidates=()
         local -a sqlite_family_bases=()
+        local glob_rc=0
+        _mole_collect_cache_candidates sqlite "$path" || glob_rc=$?
+        if mole_rc_timeout_or_signal "$glob_rc"; then return "$glob_rc"; fi
+        [[ $glob_rc -eq 0 ]] || return 0
 
-        if shopt -q dotglob; then
-            restore_dotglob=true
-        fi
-        if shopt -q failglob; then
-            restore_failglob=true
-        fi
-        shopt -s dotglob
-        shopt -u failglob
-        sqlite_candidates=("$path"/*)
-        if [[ "$restore_dotglob" != "true" ]]; then shopt -u dotglob; fi
-        if [[ "$restore_failglob" == "true" ]]; then shopt -s failglob; fi
-
-        if [[ ${#sqlite_candidates[@]} -gt 0 ]]; then
-            for candidate in "${sqlite_candidates[@]}"; do
+        if [[ ${#cache_candidates[@]} -gt 0 ]]; then
+            for candidate in "${cache_candidates[@]}"; do
                 [[ -f "$candidate" ]] || continue
                 _mole_is_user_cache_sqlite_family_path "$candidate" || continue
                 family_base=$(_mole_sqlite_family_base_path "$candidate")
@@ -1050,8 +1241,10 @@ _mole_path_is_within_existing_root() {
 # Deletion policy only. App/data protection stays in app_protection.sh.
 _mole_is_critical_deletion_path() {
     local path="$1"
+    local lower_path=""
+    mole_ascii_lowercase lower_path "$path"
 
-    case "$path" in
+    case "$lower_path" in
         # Homebrew (Intel) and user-installed software live here; individual
         # entries stay deletable. The Homebrew roots themselves are still
         # critical roots and must fall through to the deny arms below.
@@ -1063,17 +1256,17 @@ _mole_is_critical_deletion_path() {
             /dev | /dev/* | \
             /sbin | /sbin/* | \
             /usr | /usr/* | \
-            /System | /System/* | \
-            /Library | /Library/Apple | /Library/Apple/* | \
-            /Library/Application\ Support | \
-            /Library/Extensions | /Library/Extensions/* | \
-            /Library/Keychains | /Library/Keychains/* | \
-            /Applications | \
-            /Applications/Finder.app | /Applications/Finder.app/* | \
-            /Applications/Safari.app | /Applications/Safari.app/* | \
-            /Volumes | \
+            /system | /system/* | \
+            /library | /library/apple | /library/apple/* | \
+            /library/application\ support | \
+            /library/extensions | /library/extensions/* | \
+            /library/keychains | /library/keychains/* | \
+            /applications | \
+            /applications/finder.app | /applications/finder.app/* | \
+            /applications/safari.app | /applications/safari.app/* | \
+            /volumes | \
             /opt | /opt/homebrew | \
-            /Users | /Users/Shared | /Users/Guest | /Users/Guest/*)
+            /users | /users/shared | /users/guest | /users/guest/*)
             return 0
             ;;
         /private | /private/tmp)
@@ -1093,8 +1286,8 @@ _mole_is_critical_deletion_path() {
     # deletable. A single case glob cannot express "exactly one component
     # under /Users", so match one level here: this catches the empty-variable
     # collapse "/Users/$user/$leaf" -> "/Users/<name>" that would otherwise
-    # hand rm -rf an entire home directory.
-    if [[ "$path" == /Users/* && "$path" != /Users/*/* ]]; then
+    # hand rm -rf an entire home directory, including APFS case variants.
+    if [[ "$lower_path" == /users/* && "$lower_path" != /users/*/* ]]; then
         return 0
     fi
 
@@ -1163,6 +1356,108 @@ _mole_record_uninstall_refusal() {
     [[ "${_MOLE_UNINSTALL_REFUSALS_ACTIVE:-0}" == "1" ]] || return 0
     _MOLE_UNINSTALL_REFUSAL_PATHS+=("$1")
     _MOLE_UNINSTALL_REFUSAL_REASONS+=("$2")
+}
+
+# Resolve a symlink target component-by-component from the symlink's physical
+# parent directory. Expands intermediate symlinks (including dangling ones) up
+# to a hop cap so symlink loops fail closed and chains like `middle/child`
+# (where `middle -> /etc/missing`) still trip protected-path checks. Preserves
+# literal trailing newlines via sentinels on pwd/readlink.
+_MOLE_RESOLVED_SYMLINK_TARGET=""
+_mole_resolve_symlink_target_path() {
+    local link_path="$1"
+    local link_target="$2"
+    _MOLE_RESOLVED_SYMLINK_TARGET=""
+
+    local -a stack=()
+    local depth=0
+    local pending=""
+
+    if [[ "$link_target" == /* ]]; then
+        pending="${link_target#/}"
+    else
+        local link_dir="${link_path%/*}"
+        [[ -n "$link_dir" ]] || link_dir="/"
+        local physical_link_dir=""
+        physical_link_dir=$(CDPATH='' cd -P -- "$link_dir" 2> /dev/null && pwd -P && printf x) || return 1
+        physical_link_dir="${physical_link_dir%$'\n'x}"
+
+        local init_rest="${physical_link_dir#/}"
+        local init_seg=""
+        while [[ -n "$init_rest" ]]; do
+            if [[ "$init_rest" == */* ]]; then
+                init_seg="${init_rest%%/*}"
+                init_rest="${init_rest#*/}"
+            else
+                init_seg="$init_rest"
+                init_rest=""
+            fi
+            [[ -n "$init_seg" ]] || continue
+            stack[depth]="$init_seg"
+            depth=$((depth + 1))
+        done
+        pending="$link_target"
+    fi
+
+    local hops=0
+    local max_hops=40
+    local segment="" cur_path="" next_path="" next_target="" i=0
+    while [[ -n "$pending" ]]; do
+        if [[ "$pending" == */* ]]; then
+            segment="${pending%%/*}"
+            pending="${pending#*/}"
+        else
+            segment="$pending"
+            pending=""
+        fi
+        case "$segment" in
+            "" | ".")
+                continue
+                ;;
+            "..")
+                if [[ $depth -gt 0 ]]; then
+                    depth=$((depth - 1))
+                    unset "stack[$depth]"
+                fi
+                continue
+                ;;
+        esac
+
+        cur_path=""
+        i=0
+        while [[ $i -lt $depth ]]; do
+            cur_path+="/${stack[i]}"
+            i=$((i + 1))
+        done
+        next_path="${cur_path}/${segment}"
+
+        if [[ -L "$next_path" ]]; then
+            hops=$((hops + 1))
+            [[ $hops -le $max_hops ]] || return 1
+            next_target=$(readlink -n -- "$next_path" 2> /dev/null && printf x) || return 1
+            next_target="${next_target%x}"
+            if [[ "$next_target" == /* ]]; then
+                stack=()
+                depth=0
+                pending="${next_target#/}${pending:+/$pending}"
+            else
+                pending="${next_target}${pending:+/$pending}"
+            fi
+            continue
+        fi
+
+        stack[depth]="$segment"
+        depth=$((depth + 1))
+    done
+
+    local normalized=""
+    i=0
+    while [[ $i -lt $depth ]]; do
+        normalized+="/${stack[i]}"
+        i=$((i + 1))
+    done
+    [[ -n "$normalized" ]] || normalized="/"
+    _MOLE_RESOLVED_SYMLINK_TARGET="$normalized"
 }
 
 # Validate path for deletion (absolute, no traversal, not system dir)
@@ -1248,23 +1543,23 @@ validate_path_for_deletion() {
 
     # Check symlink target if path is a symbolic link
     if [[ -L "$path" ]]; then
-        local link_target
-        link_target=$(readlink "$path" 2> /dev/null) || {
+        local link_target=""
+        link_target=$(readlink -n -- "$path" 2> /dev/null && printf x) || {
             log_error "Cannot read symlink: $path"
             return 1
         }
+        link_target="${link_target%x}"
 
-        # Resolve relative symlinks to absolute paths for validation
-        local resolved_target="$link_target"
-        if [[ "$link_target" != /* ]]; then
-            local link_dir
-            link_dir=$(dirname "$path")
-            resolved_target=$(cd "$link_dir" 2> /dev/null && cd "$(dirname "$link_target")" 2> /dev/null && pwd)/$(basename "$link_target") || resolved_target=""
+        if ! _mole_resolve_symlink_target_path "$policy_path" "$link_target"; then
+            log_error "Cannot resolve symlink target: $path -> $link_target"
+            return 1
         fi
+        local resolved_target="$_MOLE_RESOLVED_SYMLINK_TARGET"
 
         # Validate resolved target against protected paths
         if [[ -n "$resolved_target" ]]; then
-            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target")
+            resolved_target=$(_mole_normalize_deletion_policy_path "$resolved_target" && printf x)
+            resolved_target="${resolved_target%$'\n'x}"
             if _mole_is_critical_deletion_path "$resolved_target"; then
                 log_error "Symlink points to protected system path: $path -> $resolved_target"
                 return 1
@@ -1367,12 +1662,13 @@ validate_path_for_deletion() {
         fi
     fi
 
-    # Browser partial downloads are mutable user files, not ordinary caches.
-    # Recheck them here so safe_remove binds the open-handle evidence at the
-    # final deletion boundary instead of trusting an earlier cleanup scan.
-    if _mole_is_incomplete_download_path "$policy_path"; then
+    # Browser, Homebrew, and electron-updater partial downloads are mutable
+    # files, not ordinary caches. Recheck them here so safe_remove binds the
+    # open-handle evidence at the final deletion boundary instead of trusting
+    # an earlier cleanup scan.
+    if _mole_is_incomplete_download_path "$policy_path" || _mole_is_electron_updater_cache_dir "$policy_path"; then
         local download_open_state=0
-        _mole_paths_have_open_handle "$policy_path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$policy_path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             _mole_record_clean_cancellation "$download_open_state"
             return "$download_open_state"
@@ -1393,6 +1689,14 @@ validate_path_for_deletion() {
         if [[ "${MO_DEBUG:-0}" == "1" ]]; then
             log_warning "Path validation: endpoint-security agent cache skipped: $policy_path"
         fi
+        return 1
+    fi
+
+    # Licence caches that should_protect_path keeps sit under the
+    # /private/var/folders allowlist below, which returns before that check.
+    if declare -f is_licence_darwin_cache_path > /dev/null 2>&1 && is_licence_darwin_cache_path "$policy_path"; then
+        _mole_record_uninstall_refusal "$path" protected
+        debug_log "Path validation: licence cache under var/folders kept: $policy_path"
         return 1
     fi
 
@@ -1471,12 +1775,12 @@ _record_file_ops_dry_run_target() {
         fi
     fi
 
-    # A browser can reopen a partial download while the size probe runs. Keep
-    # dry-run eligibility aligned with the real final sink instead of listing a
-    # file that real cleanup would now refuse.
-    if _mole_is_incomplete_download_path "$path"; then
+    # A browser or updater can open a partial download while the size probe
+    # runs. Keep dry-run eligibility aligned with the real final sink instead
+    # of listing a target that real cleanup would now refuse.
+    if _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; then
         local download_open_state=0
-        _mole_paths_have_open_handle "$path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             return "$download_open_state"
         fi
@@ -1523,6 +1827,43 @@ _mole_note_clean_cancel_source() {
 }
 
 # Safe wrapper around rm -rf with validation
+# This sink is a plain rm as the invoking user. An item another user owns
+# (root's leftovers from `sudo gem`, `sudo npm`, `sudo bundle`) fails there
+# unless this user can still unlink it: its folder is writable and not sticky,
+# and a folder item is itself writable. safe_remove asks before its dry-run
+# return and _safe_clean_impl before recording its preview, so a row the run
+# would refuse on every clean is never listed (Mole Mac
+# CacheScanner.userSinkRefusesOnOwnership). Never ask it for a sudo sink,
+# which removes root-owned items itself.
+# A link is unlinked in its folder whoever owns it, so it is never refused here.
+_mole_path_owned_by_current_user() {
+    [[ -O "$1" ]]
+}
+
+_mole_user_sink_refuses_on_ownership() {
+    local path="$1"
+    [[ ${EUID:-0} -ne 0 ]] || return 1
+    [[ -e "$path" && ! -L "$path" ]] || return 1
+    _mole_path_owned_by_current_user "$path" && return 1
+    local parent="${path%/*}"
+    [[ -n "$parent" ]] || parent=/
+    [[ -d "$parent" && -w "$parent" && ! -k "$parent" ]] || return 0
+    [[ ! -d "$path" || -w "$path" ]] || return 0
+    return 1
+}
+
+# The preview half of a user-level cleaner that records its own rows and then
+# removes through safe_remove: an item safe_remove would refuse on ownership is
+# not listed, so the preview matches the run. Sudo sinks keep calling
+# record_dry_run_cleanup_target directly, which still lists root-owned rows.
+mole_record_user_sink_dry_run_target() {
+    if _mole_user_sink_refuses_on_ownership "$1"; then
+        debug_log "Preview left out an item another user owns: $1"
+        return 1
+    fi
+    record_dry_run_cleanup_target "$@"
+}
+
 safe_remove() {
     local path="$1"
     local silent="${2:-false}"
@@ -1588,9 +1929,16 @@ safe_remove() {
         return 1
     fi
 
-    # Check if path exists
-    if [[ ! -e "$path" ]]; then
+    # Check if path exists (including dangling symlinks)
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
+    fi
+
+    # Before the dry-run return, so a preview never lists what the run refuses.
+    if _mole_user_sink_refuses_on_ownership "$path"; then
+        debug_log "Skipped removal of an item another user owns: $path"
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "owned by another user"
+        return 1
     fi
 
     # Keep preview eligibility identical to real cleanup. This first check
@@ -1756,16 +2104,16 @@ safe_remove() {
         exact_probe_target_id="$sqlite_target_id"
     fi
 
-    # Downloads are outside the user-cache owner guard above. Recheck the exact
-    # file after sizing so a browser that resumed the transfer cannot race the
-    # earlier validation into the unlink.
-    if _mole_is_incomplete_download_path "$path"; then
+    # Downloads and electron-updater caches are outside the reverse-DNS user
+    # cache owner guard above. Recheck after sizing so a transfer that started
+    # or resumed while du ran cannot race the earlier validation into unlink.
+    if _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; then
         _mole_snapshot_path_identity "$path" || return 1
         local download_parent="$_MOLE_PATH_SNAPSHOT_PARENT"
         local download_parent_id="$_MOLE_PATH_SNAPSHOT_PARENT_ID"
         local download_target_id="$_MOLE_PATH_SNAPSHOT_TARGET_ID"
         local download_open_state=0
-        _mole_paths_have_open_handle "$path" || download_open_state=$?
+        _mole_incomplete_download_open_state "$path" || download_open_state=$?
         if mole_rc_timeout_or_signal "$download_open_state"; then
             _mole_record_clean_cancellation "$download_open_state"
             return "$download_open_state"
@@ -2079,12 +2427,13 @@ safe_sudo_remove() {
         return 1
     fi
 
-    if [[ ! -e "$path" ]]; then
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
         return 0
     fi
 
     if [[ -L "$path" ]]; then
         log_error "Refusing to sudo remove symlink: $path"
+        log_operation "${MOLE_CURRENT_COMMAND:-clean}" "SKIPPED" "$path" "symlink"
         return 1
     fi
 
@@ -3242,9 +3591,21 @@ _mole_move_path_to_user_trash() {
         run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
             sudo -n /bin/chmod 700 "$stage_dir" 2> /dev/null || handoff_rc=$?
         if [[ $handoff_rc -eq 0 ]]; then
+            local payload_chown_rc=0
             run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
                 sudo -n /usr/sbin/chown -Rhx "$owner_uid:$owner_gid" \
-                "$stage_path" 2> /dev/null || handoff_rc=$?
+                "$stage_path" 2> /dev/null || payload_chown_rc=$?
+            if [[ $payload_chown_rc -ne 0 ]]; then
+                if mole_rc_timeout_or_signal "$payload_chown_rc"; then
+                    handoff_rc=$payload_chown_rc
+                else
+                    # macOS 26/27 input method bundles under /Library/Input Methods can
+                    # return EPERM on recursive payload chown (#2505). Moving stage_path
+                    # into ~/.Trash only requires ownership of stage_dir itself, so fall
+                    # back to handing over stage_dir instead of stranding the bundle.
+                    debug_log "Recursive payload chown failed (rc=$payload_chown_rc); falling back to stage directory handoff: $stage_path"
+                fi
+            fi
         fi
         if [[ $handoff_rc -eq 0 ]]; then
             run_with_timeout "$MOLE_TIMEOUT_DISK_VERIFY_SEC" \
@@ -3494,6 +3855,10 @@ _mole_delete_log() {
     local target="$4"
 
     local log_file="${MOLE_DELETE_LOG:-$HOME/Library/Logs/mole/deletions.log}"
+    if [[ -L "$log_file" ]]; then
+        _mole_warn_log_broken "symlink: $log_file"
+        return 0
+    fi
     local log_dir
     log_dir="${log_file%/*}"
     [[ "$log_dir" != "$log_file" ]] || log_dir="."
@@ -3507,6 +3872,15 @@ _mole_delete_log() {
         return 0
     fi
 
+    # Rotate and restrict permissions once per deletions log path, including
+    # custom MOLE_DELETE_LOG overrides set after rotate_log_once ran.
+    if [[ "${_MOLE_DELETE_LOG_ROTATED_PATH:-}" != "$log_file" ]]; then
+        if [[ -e "$log_file" || -e "${log_file}.old" ]]; then
+            _mole_rotate_audit_log "$log_file" "$OPLOG_MAX_SIZE_DEFAULT"
+        fi
+        export _MOLE_DELETE_LOG_ROTATED_PATH="$log_file"
+    fi
+
     local ts
     ts=$(date '+%Y-%m-%dT%H:%M:%S%z' 2> /dev/null || echo "unknown")
 
@@ -3514,9 +3888,9 @@ _mole_delete_log() {
     _mole_escape_log_value size_kb "$size_kb"
     _mole_escape_log_value status "$status"
     _mole_escape_log_value target "$target"
-    if ! printf '%s\t%s\t%s\t%s\t%s\n' \
-        "$ts" "$mode" "$size_kb" "$status" "$target" \
-        >> "$log_file" 2> /dev/null; then
+    local log_line
+    printf -v log_line '%s\t%s\t%s\t%s\t%s' "$ts" "$mode" "$size_kb" "$status" "$target"
+    if ! _mole_append_private_lines "$log_file" "$log_line"; then
         _mole_warn_log_broken "write to: $log_file"
     fi
 }
@@ -3525,12 +3899,16 @@ _mole_delete_log() {
 # Safe Find and Delete Operations
 # ============================================================================
 
-# Safe file discovery and deletion with depth and age limits
+# Safe file discovery and deletion with depth and age limits. With a label,
+# the completed matches go through safe_clean, so the preview and a real run
+# both show one row and count it in the total. Without one no row is shown,
+# the preview still counts the matches and a real run does not.
 safe_find_delete() {
     local base_dir="$1"
     local pattern="$2"
     local age_days="${3:-7}"
     local type_filter="${4:-f}"
+    local label="${5:-}"
 
     local pending_clean_cancel="${MOLE_CLEAN_CANCEL_STATUS:-0}"
     if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "$pending_clean_cancel"; then
@@ -3551,6 +3929,13 @@ safe_find_delete() {
     # Validate type filter
     if [[ "$type_filter" != "f" && "$type_filter" != "d" ]]; then
         log_error "Invalid type filter: $type_filter, must be 'f' or 'd'"
+        return 1
+    fi
+
+    # Whole days only, without a leading zero, before `[[ -gt ]]` evaluates it
+    # as arithmetic.
+    if [[ ! "$age_days" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        log_error "Invalid age: $age_days, must be a non-negative integer of days"
         return 1
     fi
 
@@ -3577,6 +3962,17 @@ safe_find_delete() {
 
     # Iterate only a completed result set so a timeout cannot authorize
     # deletion of the partial prefix.
+    if [[ -n "$label" ]] && declare -f safe_clean > /dev/null 2>&1; then
+        local -a labeled_matches=()
+        while IFS= read -r -d '' match; do
+            labeled_matches+=("$match")
+        done < "$scan_file"
+        rm -f -- "$scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
+        [[ ${#labeled_matches[@]} -gt 0 ]] || return 0
+        local labeled_rc=0
+        safe_clean "${labeled_matches[@]}" "$label" || labeled_rc=$?
+        return "$labeled_rc"
+    fi
     # Per-caller whitelist gates were missed in past releases (see #710, #724,
     # #738, #744, #757); enforcing here makes the protection structural so
     # new clean_* functions get whitelist enforcement for free.
@@ -3606,7 +4002,7 @@ safe_find_delete() {
             [[ $match_size_rc -eq 0 ]] || match_size_kb=0
             [[ "$match_size_kb" =~ ^[0-9]+$ ]] || match_size_kb=0
             local preview_rc=0
-            record_dry_run_cleanup_target "$match" "$match_size_kb" 1 true || preview_rc=$?
+            mole_record_user_sink_dry_run_target "$match" "$match_size_kb" 1 true || preview_rc=$?
             if [[ $preview_rc -ge 128 ]]; then
                 delete_rc=$preview_rc
                 break
@@ -3680,6 +4076,10 @@ safe_sudo_find_delete() {
     # cleanup. It is reset for every invocation and updated only for confirmed
     # removals or accepted dry-run previews.
     MOLE_SAFE_SUDO_FIND_DELETE_COUNT=0
+    # The KB of those same matches, on the allocated-block basis get_path_size_kb
+    # uses for a file, so a caller that prints a row can add it to the run total.
+    # A real-run directory match (no caller passes d) adds its count only.
+    MOLE_SAFE_SUDO_FIND_DELETE_KB=0
 
     local pending_clean_cancel="${MOLE_CLEAN_CANCEL_STATUS:-0}"
     if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "$pending_clean_cancel"; then
@@ -3690,8 +4090,18 @@ safe_sudo_find_delete() {
         log_error "Invalid type filter: $type_filter, must be 'f' or 'd'"
         return 1
     fi
-    if [[ ! "$age_days" =~ ^[0-9]+$ ]]; then
-        log_error "Invalid age: $age_days, must be a non-negative integer"
+    # Age is whole days, or whole minutes written as `<N>m` for a target whose
+    # files never live a day (#1994). Scan and the per-file recheck below use
+    # the same find test.
+    local age_test="-mtime"
+    local age_value="$age_days"
+    # No leading zero: `[[ 08 -gt 0 ]]` is an invalid octal number, which
+    # would drop the age test from the scan while the recheck kept it.
+    if [[ "$age_days" =~ ^(0|[1-9][0-9]*)m$ ]]; then
+        age_test="-mmin"
+        age_value="${BASH_REMATCH[1]}"
+    elif [[ ! "$age_days" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        log_error "Invalid age: $age_days, must be a non-negative integer of days or <N>m minutes"
         return 1
     fi
     if [[ ! "$max_depth" =~ ^[1-5]$ ]]; then
@@ -3816,7 +4226,7 @@ safe_sudo_find_delete() {
         return "$link_rc"
     fi
 
-    debug_log "Finding, sudo, in $base_dir: $pattern, age: ${age_days}d, type: $type_filter"
+    debug_log "Finding, sudo, in $base_dir: $pattern, age: $age_test +$age_value, type: $type_filter"
 
     local find_args=("-maxdepth" "$max_depth")
     local match_all_names=false
@@ -3841,8 +4251,8 @@ safe_sudo_find_delete() {
         fi
     fi
     find_args+=("-type" "$type_filter")
-    if [[ "$age_days" -gt 0 ]]; then
-        find_args+=("-mtime" "+$age_days")
+    if [[ "$age_value" -gt 0 ]]; then
+        find_args+=("$age_test" "+$age_value")
     fi
 
     # Materialize the completed scan before deleting anything. Process
@@ -3882,10 +4292,12 @@ safe_sudo_find_delete() {
     # and preview output stay unchanged.
     local -a batch_files=()
     local -a batch_identities=()
+    local -a batch_sizes_kb=()
     local max_batch_items=""
     max_batch_items=$(_mole_privileged_batch_max_items)
     [[ "$max_batch_items" =~ ^[1-9][0-9]*$ ]] || max_batch_items=4096
     local removed_count=0
+    local removed_kb=0
     local delete_rc=0
     local deadline_reached=false
     local batch_aborted=false
@@ -3924,9 +4336,21 @@ safe_sudo_find_delete() {
             # they have no unprivileged identity to fall back to.
             if [[ ${EUID:-0} -ne 0 ]]; then
                 local mutable_rc=0
+                local mutable_blocks=""
+                if [[ "$type_filter" == "f" ]]; then
+                    local mutable_size_rc=0
+                    mutable_blocks=$("$STAT_BSD" -f%b "$match" 2> /dev/null) || mutable_size_rc=$?
+                    if [[ $mutable_size_rc -ge 128 ]]; then
+                        delete_rc=$mutable_size_rc
+                        break
+                    fi
+                fi
                 safe_remove "$match" true "" "$deadline_seconds" || mutable_rc=$?
                 if [[ $mutable_rc -eq 0 ]]; then
                     removed_count=$((removed_count + 1))
+                    if [[ "$mutable_blocks" =~ ^[0-9]+$ ]]; then
+                        removed_kb=$((removed_kb + (mutable_blocks + 1) / 2))
+                    fi
                 elif mole_rc_timeout_or_signal "$mutable_rc"; then
                     delete_rc=$mutable_rc
                     break
@@ -3968,6 +4392,7 @@ safe_sudo_find_delete() {
             fi
             if [[ $preview_rc -eq 0 ]]; then
                 removed_count=$((removed_count + 1))
+                removed_kb=$((removed_kb + match_size_kb))
             fi
             continue
         fi
@@ -3976,12 +4401,17 @@ safe_sudo_find_delete() {
         if [[ "$type_filter" == "f" && "${MOLE_DRY_RUN:-0}" != "1" && ! -L "$match" ]]; then
             local identity_timeout=""
             local match_identity=""
+            local match_blocks=""
             local identity_rc=0
             identity_timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" \
                 "$deadline_seconds") || identity_rc=$?
             if [[ $identity_rc -eq 0 ]]; then
+                # The same stat also reads the allocated blocks the batch
+                # reports as removed once the worker confirms this file.
                 match_identity=$(_mole_bounded_sudo "$identity_timeout" \
-                    -n "$STAT_BSD" -f%d:%i:%m "$match" < /dev/null 2> /dev/null) || identity_rc=$?
+                    -n "$STAT_BSD" -f'%d:%i:%m %b' "$match" < /dev/null 2> /dev/null) || identity_rc=$?
+                match_blocks="${match_identity##* }"
+                match_identity="${match_identity% *}"
             fi
             if mole_rc_timeout_or_signal "$identity_rc"; then
                 delete_rc=$identity_rc
@@ -3994,8 +4424,10 @@ safe_sudo_find_delete() {
                     batch_aborted=true
                     break
                 fi
+                [[ "$match_blocks" =~ ^[0-9]+$ ]] || match_blocks=0
                 batch_files+=("$match")
                 batch_identities+=("$match_identity")
+                batch_sizes_kb+=("$(((match_blocks + 1) / 2))")
             elif [[ $delete_rc -eq 0 ]]; then
                 delete_rc=${identity_rc:-1}
                 [[ $delete_rc -ne 0 ]] || delete_rc=1
@@ -4045,8 +4477,9 @@ safe_sudo_find_delete() {
                 _mole_bounded_sudo "$batch_timeout" \
                     -n xargs -0 /bin/sh -c '
                         stat_tool=$1
-                        age_days=$2
-                        shift 2
+                        age_test=$2
+                        age_value=$3
+                        shift 3
                         for record do
                             dev=${record%%:*}
                             rest=${record#*:}
@@ -4055,8 +4488,8 @@ safe_sudo_find_delete() {
                             mtime=${rest%%:*}
                             path=${rest#*:}
                             expected=$dev:$ino:$mtime
-                            if [ "$age_days" -gt 0 ]; then
-                                actual=$(/usr/bin/find "$path" -maxdepth 0 -type f -mtime "+$age_days" \
+                            if [ "$age_value" -gt 0 ]; then
+                                actual=$(/usr/bin/find "$path" -maxdepth 0 -type f "$age_test" "+$age_value" \
                                     -exec "$stat_tool" -f%d:%i:%m {} \; 2>/dev/null) || continue
                             else
                                 actual=$($stat_tool -f%d:%i:%m "$path" 2>/dev/null) || continue
@@ -4065,7 +4498,7 @@ safe_sudo_find_delete() {
                             /bin/rm -f -- "$path" || exit 1
                             printf "%s\0" "$path"
                         done
-                    ' sh "$STAT_BSD" "$age_days" > "$batch_result_file" 2> /dev/null || batch_rc=$?
+                    ' sh "$STAT_BSD" "$age_test" "$age_value" > "$batch_result_file" 2> /dev/null || batch_rc=$?
 
             local batch_ts=""
             local batch_command=""
@@ -4074,10 +4507,21 @@ safe_sudo_find_delete() {
                 operation_log_command batch_command "${MOLE_CURRENT_COMMAND:-clean}"
             fi
             local batch_ack_count=0
+            local batch_ack_index=0
             local -a removed_lines=()
             local batch_file=""
             while IFS= read -r -d '' batch_file; do
                 batch_ack_count=$((batch_ack_count + 1))
+                # The worker confirms files in batch order and skips the ones
+                # whose identity changed, so walk forward to this one's size.
+                while [[ $batch_ack_index -lt ${#batch_files[@]} &&
+                    "${batch_files[$batch_ack_index]}" != "$batch_file" ]]; do
+                    batch_ack_index=$((batch_ack_index + 1))
+                done
+                if [[ $batch_ack_index -lt ${#batch_files[@]} ]]; then
+                    removed_kb=$((removed_kb + batch_sizes_kb[batch_ack_index]))
+                    batch_ack_index=$((batch_ack_index + 1))
+                fi
                 if [[ -n "$batch_ts" ]]; then
                     removed_lines+=("[$batch_ts] [$batch_command] REMOVED $batch_file (batch)")
                 fi
@@ -4101,6 +4545,7 @@ safe_sudo_find_delete() {
     fi
 
     MOLE_SAFE_SUDO_FIND_DELETE_COUNT=$removed_count
+    MOLE_SAFE_SUDO_FIND_DELETE_KB=$removed_kb
 
     [[ $delete_rc -lt 128 ]] || _mole_record_clean_cancellation "$delete_rc"
     if [[ $restore_errexit -eq 1 ]]; then

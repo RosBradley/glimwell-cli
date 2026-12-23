@@ -69,7 +69,7 @@ run_hook() {
     local skill
     local skill_link
 
-    for skill in bugs glimwell release-flow release-notes; do
+    for skill in glimwell release-flow release-notes weekly-audit; do
         skill_link="$PROJECT_ROOT/.agents/skills/$skill"
         [ -L "$skill_link" ]
         [ "$(readlink "$skill_link")" = "../../.claude/skills/$skill" ]

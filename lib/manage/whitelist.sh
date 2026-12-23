@@ -25,7 +25,8 @@ readonly WHITELIST_CONFIG_OPTIMIZE_LEGACY="$HOME/.config/mole/whitelist_checks"
 # Default / safety whitelist patterns defined in lib/core/base.sh:
 # - DEFAULT_WHITELIST_PATTERNS
 # - SAFETY_WHITELIST_PATTERNS (always merged for clean mode)
-# - FINDER_METADATA_SENTINEL
+# - FINDER_METADATA_SENTINEL (AppleDouble metadata, optional default)
+# - DS_STORE_SENTINEL (optional default)
 
 # Save whitelist patterns to config (defaults to "clean" for legacy callers)
 save_whitelist_patterns() {
@@ -50,15 +51,13 @@ save_whitelist_patterns() {
         header_text="# Glimwell Optimization Whitelist - These checks will be skipped during optimization"
     else
         config_file="$WHITELIST_CONFIG_CLEAN"
-        header_text="# Glimwell Whitelist - Protected paths won't be deleted\n# Saved selections replace optional defaults; built-in safety protections still apply.\n# Add one pattern per line to keep items safe."
+        header_text="# Glimwell Whitelist - Protected paths won't be deleted\n${WHITELIST_CLEAN_FORMAT_PREFIX}${WHITELIST_CLEAN_FORMAT_VERSION}\n# Saved selections replace optional defaults; built-in safety protections still apply.\n# Add one pattern per line to keep items safe."
     fi
 
     ensure_user_file "$config_file"
 
-    echo -e "$header_text" > "$config_file"
-
+    local -a unique_patterns=()
     if [[ ${#patterns[@]} -gt 0 ]]; then
-        local -a unique_patterns=()
         for pattern in "${patterns[@]}"; do
             # Optimize also accepts path patterns for diagnostic exclusions, so
             # migrate only task IDs that this release explicitly retired.
@@ -77,13 +76,33 @@ save_whitelist_patterns() {
             [[ "$duplicate" == "true" ]] && continue
             unique_patterns+=("$pattern")
         done
+    fi
 
-        if [[ ${#unique_patterns[@]} -gt 0 ]]; then
-            printf '\n' >> "$config_file"
-            for pattern in "${unique_patterns[@]}"; do
-                echo "$pattern" >> "$config_file"
-            done
-        fi
+    # An existing list replaces the defaults, so truncating it in place and
+    # then failing a write (full disk, I/O error) left a partial list that the
+    # next run trusted as complete. Write the whole list beside the final file
+    # of any dotfile link chain and rename it into place.
+    local target tmp_file original_mode
+    target=$(mole_resolve_link_chain "$config_file") || return 1
+    original_mode=$("$STAT_BSD" -f '%Lp' "$target" 2> /dev/null || true)
+    tmp_file=$(mktemp "${target}.XXXXXX") || return 1
+    # mktemp creates 0600; keep the mode the list already had.
+    if [[ -n "$original_mode" ]]; then
+        chmod "$original_mode" "$tmp_file" 2> /dev/null || true
+    fi
+    # Capture the write status directly instead of `! { ... }` because Bash 3.2
+    # drops the negation on a brace-group redirect error, which would proceed to
+    # mv and replace the live list with an empty file. Use >| for noclobber.
+    local write_rc=0
+    {
+        echo -e "$header_text" &&
+            if [[ ${#unique_patterns[@]} -gt 0 ]]; then
+                printf '\n' && printf '%s\n' "${unique_patterns[@]}"
+            fi
+    } >| "$tmp_file" || write_rc=$?
+    if [[ $write_rc -ne 0 ]] || ! mv -f "$tmp_file" "$target"; then
+        rm -f "$tmp_file" # SAFE: exact mktemp-created whitelist scratch file
+        return 1
     fi
 }
 
@@ -137,6 +156,7 @@ npm package cache|$HOME/.npm/_cacache/*|package_manager
 pip Python package cache|$HOME/Library/Caches/pip/*|package_manager
 uv Python package cache|$HOME/.cache/uv/*|package_manager
 tealdeer tldr pages cache|$HOME/Library/Caches/tealdeer/tldr-pages|package_manager
+tlrc tldr pages cache|$HOME/Library/Caches/tlrc|package_manager
 Homebrew downloaded packages|$HOME/Library/Caches/Homebrew/*|package_manager
 Yarn v1 package cache|$HOME/Library/Caches/Yarn/*|package_manager
 pnpm package store|$HOME/Library/pnpm/store/*|package_manager
@@ -147,7 +167,7 @@ RubyGems package cache|$HOME/.gem/ruby/*/cache/*.gem|package_manager
 RubyGems spec cache|$HOME/.gem/specs/*|package_manager
 Conda package metadata/tarball cache|$HOME/.conda/pkgs|package_manager
 Anaconda package metadata/tarball cache|$HOME/anaconda3/pkgs|package_manager
-Playwright browser binaries|$HOME/Library/Caches/ms-playwright*|ai_ml_cache
+Playwright browser binaries|$HOME/Library/Caches/ms-playwright|ai_ml_cache
 Camoufox browser binaries|$HOME/Library/Caches/camoufox*|ai_ml_cache
 Cypress test runner binaries|$HOME/Library/Caches/Cypress*|ai_ml_cache
 Safari web browser cache|$HOME/Library/Caches/com.apple.Safari/*|browser_cache
@@ -182,8 +202,9 @@ EOF
     if darwin_user_cache=$(mole_darwin_user_cache_root); then
         printf 'Clang module cache|%s/clang/*|compiler_cache\n' "$darwin_user_cache"
     fi
-    # Add FINDER_METADATA with constant reference
-    echo "Finder metadata, .DS_Store|$FINDER_METADATA_SENTINEL|system_cache"
+    # Finder metadata and .DS_Store are independently optional in format 2.
+    echo "Finder metadata|$FINDER_METADATA_SENTINEL|system_cache"
+    echo ".DS_Store|$DS_STORE_SENTINEL|system_cache"
 }
 
 # Get all optimize items with their patterns
@@ -233,13 +254,21 @@ load_whitelist() {
         fi
     fi
 
+    local format_version=0
     if [[ $config_state -eq 0 ]]; then
+        local detected
         while IFS= read -r line || [[ -n "$line" ]]; do
             # shellcheck disable=SC2295
             line="${line#"${line%%[![:space:]]*}"}"
             # shellcheck disable=SC2295
             line="${line%"${line##*[![:space:]]}"}"
-            [[ -z "$line" || "$line" =~ ^# ]] && continue
+            if [[ -z "$line" || "$line" =~ ^# ]]; then
+                if [[ "$mode" == "clean" ]]; then
+                    detected=$(mole_whitelist_format_from_comment "$line")
+                    [[ -n "$detected" ]] && format_version="$detected"
+                fi
+                continue
+            fi
             patterns+=("$line")
         done < "$config_file"
     else
@@ -279,6 +308,12 @@ load_whitelist() {
             if [[ "$mode" == "clean" ]] && patterns_equivalent "$pattern" "$HOME/Library/Developer/Xcode/iOS DeviceSupport/*/Symbols/System/Library/Caches/*"; then
                 pattern="$HOME/Library/Developer/Xcode/* DeviceSupport/*/Symbols/System/Library/Caches/*"
             fi
+            # Playwright browser binaries used to be saved as ms-playwright*,
+            # which also matched ms-playwright-mcp and hid its cache leaves
+            # (#2199). Narrow the legacy row to the exact binaries folder.
+            if [[ "$mode" == "clean" ]] && patterns_equivalent "$pattern" "$HOME/Library/Caches/ms-playwright*"; then
+                pattern="$HOME/Library/Caches/ms-playwright"
+            fi
             local duplicate="false"
             if [[ ${#unique_patterns[@]} -gt 0 ]]; then
                 for existing in "${unique_patterns[@]}"; do
@@ -293,7 +328,12 @@ load_whitelist() {
         done
         if [[ ${#unique_patterns[@]} -gt 0 ]]; then
             CURRENT_WHITELIST_PATTERNS=("${unique_patterns[@]}")
-            WHITELIST_PATTERNS=("${unique_patterns[@]}")
+            # is_path_whitelisted compares expanded paths, as the clean loader
+            # in lib/core/base.sh provides; CURRENT_ keeps the saved spelling.
+            WHITELIST_PATTERNS=()
+            for pattern in "${unique_patterns[@]}"; do
+                WHITELIST_PATTERNS+=("${pattern/#\~/$HOME}")
+            done
         else
             CURRENT_WHITELIST_PATTERNS=()
             WHITELIST_PATTERNS=()
@@ -313,7 +353,9 @@ load_whitelist() {
     fi
 
     # Hard safety defaults always reach existing clean whitelist files (#1396).
+    # Pre-split files also keep .DS_Store protection (#2214).
     if [[ "$mode" == "clean" ]]; then
+        migrate_pre_split_ds_store_whitelist "$format_version"
         ensure_safety_whitelist_patterns
     fi
 }
@@ -362,13 +404,15 @@ manage_whitelist_categories() {
     if [[ "$mode" == "optimize" ]]; then
         items_source=$(get_optimize_whitelist_items)
         active_config_file="$WHITELIST_CONFIG_OPTIMIZE"
-        local display_config="${active_config_file/#$HOME/~}"
+        local display_config
+        display_config=$(mole_tilde_path "$active_config_file")
         menu_title="Whitelist Manager, Select optimize tasks to ignore
 ${GRAY}Edit: ${display_config}${NC}"
     else
         items_source=$(get_all_cache_items)
         active_config_file="$WHITELIST_CONFIG_CLEAN"
-        local display_config="${active_config_file/#$HOME/~}"
+        local display_config
+        display_config=$(mole_tilde_path "$active_config_file")
         # Naming the file was not enough: users read the category list as the
         # whole feature and did not know the file also takes arbitrary paths,
         # so a cache Mole cleans but does not list looked unprotectable
@@ -485,7 +529,7 @@ ${GRAY}Edit: ${display_config}, any path added there is protected too${NC}"
             if [[ $idx -ge 0 && $idx -lt ${#cache_patterns[@]} ]]; then
                 local pattern="${cache_patterns[$idx]}"
                 # Convert back to portable format with ~
-                pattern="${pattern/#$HOME/~}"
+                pattern=$(mole_tilde_path "$pattern")
                 selected_patterns+=("$pattern")
             fi
         done
@@ -517,7 +561,8 @@ ${GRAY}Edit: ${display_config}, any path added there is protected too${NC}"
     else
         summary_lines+=("Protected ${total_protected} caches")
     fi
-    local display_config="${active_config_file/#$HOME/~}"
+    local display_config
+    display_config=$(mole_tilde_path "$active_config_file")
     summary_lines+=("Config: ${GRAY}${display_config}${NC}")
 
     print_summary_block "${summary_lines[@]}"

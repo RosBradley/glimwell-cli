@@ -312,7 +312,7 @@ validate_path_for_deletion "$HOME/.cache/fixture-tool/f" && echo "ALLOWED"'
 		add_site lib/clean/brew.sh 'brew cleanup --prune=30 >' clean_homebrew glimwell_clean_step_selected
 		add_site lib/clean/dev.sh 'gh config clear-cache || command_status' _run_github_cli_clear_cache_bound ''
 		add_site lib/clean/dev.sh '_run_github_cli_clear_cache_bound "' clean_github_cli_cache glimwell_clean_step_selected
-		add_site lib/clean/dev.sh 'command_args=(env "$cache_kind=$physical_root" go clean)' _run_go_cache_clean_bound ''
+		add_site lib/clean/dev.sh '"$cache_kind=$physical_root" go clean)' _run_go_cache_clean_bound ''
 		add_site lib/clean/dev.sh '    _run_go_cache_clean_bound ' clean_go_cache_root glimwell_clean_step_selected
 		add_site lib/clean/dev.sh 'docker builder prune' clean_docker_unused_data glimwell_clean_step_selected
 		add_site lib/clean/dev.sh 'docker image prune' clean_docker_unused_data glimwell_clean_step_selected
@@ -380,7 +380,8 @@ validate_path_for_deletion "$HOME/.cache/fixture-tool/f" && echo "ALLOWED"'
 			*'brew cleanup --prune=30 >'* | *'go clean)'* | *'go clean $clean_flag'* | *'docker builder prune'* | *'docker image prune'* | \
 				*'tart prune --entries'* | *'delete unavailable 2>&1'* | *'tmutil delete "$inprogress_file"'* | \
 				*'gh config clear-cache ||'* | *'gh config clear-cache --help'* | *'kill -TERM "$pid"'* | *'kill -9 "$pid"'* | \
-				*'echo -e'* | *'debug_log'* | *'log_warning_to_file'* | *'brew autoremove --dry-run'* | *'brew cleanup --prune=30 --dry-run'*) ;;
+				*'echo -e'* | *'debug_log'* | *'log_warning_to_file'* | *'brew autoremove --dry-run'* | *'brew cleanup --prune=30 --dry-run'* | \
+				*'log_operation "'* | *'printf -v command_hint'*) ;;
 			*) unexpected+="$line"$'\n' ;;
 		esac
 	done <<< "$output"

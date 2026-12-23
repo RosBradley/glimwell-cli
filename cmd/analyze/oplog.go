@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // deleteAudit writes one analyze delete batch into the logs the shell side
@@ -102,9 +104,15 @@ func logSizeText(bytes int64) string {
 		return fmt.Sprintf("%d.%02dGB", scaled/100, scaled%100)
 	case bytes >= 1_000_000:
 		scaled := (bytes*10 + 500_000) / 1_000_000
+		if scaled >= 10_000 {
+			return "1.00GB"
+		}
 		return fmt.Sprintf("%d.%01dMB", scaled/10, scaled%10)
 	case bytes >= 1_000:
-		return fmt.Sprintf("%dKB", (bytes+500)/1000)
+		if kb := (bytes + 500) / 1000; kb < 1000 {
+			return fmt.Sprintf("%dKB", kb)
+		}
+		return "1.0MB"
 	default:
 		return fmt.Sprintf("%dB", max(bytes, 0))
 	}
@@ -114,9 +122,14 @@ func appendLogLines(path string, lines ...string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
+	}
+	// Strip group/other bits from pre-existing regular logs without adding
+	// owner-write bits (a read-only 0444 log already failed OpenFile above).
+	if info, statErr := file.Stat(); statErr == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o077 != 0 {
+		_ = file.Chmod(info.Mode().Perm() &^ 0o077)
 	}
 	_, writeErr := file.WriteString(strings.Join(lines, "\n") + "\n")
 	closeErr := file.Close()

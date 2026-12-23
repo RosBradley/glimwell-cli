@@ -66,7 +66,59 @@ elif command -v unzip > /dev/null 2>&1; then
     ZIP_LIST_CMD=(unzip -Z -1)
 fi
 
-TERMINAL_WIDTH=0
+# Info-ZIP zipinfo/unzip enable wildcard/backslash parsing for the whole archive
+# argument whenever *, ?, or [ appears anywhere in it (including parent dirs).
+# Escape only the basename (after cd into the parent directory when special
+# characters appear anywhere in the path) and guard leading hyphens with ./.
+_INSTALLER_ZIP_LIST_ARG_REPLY=""
+_installer_zip_escape_basename() {
+    local base="$1"
+    local arg="$base"
+    if [[ "$base" == *"["* || "$base" == *"*"* || "$base" == *"?"* ]]; then
+        local LC_ALL=C
+        local rest="$base" escaped="" ch=""
+        while [[ -n "$rest" ]]; do
+            ch="${rest:0:1}"
+            rest="${rest:1}"
+            case "$ch" in
+                \\) escaped+="\\\\" ;;
+                \[) escaped+='[[]' ;;
+                \*) escaped+='[*]' ;;
+                \?) escaped+='[?]' ;;
+                *) escaped+="$ch" ;;
+            esac
+        done
+        arg="$escaped"
+    fi
+    if [[ "$arg" == -* ]]; then
+        arg="./$arg"
+    fi
+    _INSTALLER_ZIP_LIST_ARG_REPLY="$arg"
+}
+
+# Resolve an external command to an absolute path before changing directories
+# so a relative PATH entry (such as ".") can never execute a decoy binary
+# inside an untrusted scan directory.
+_INSTALLER_CMD_PATH_REPLY=""
+_installer_resolve_cmd_path() {
+    local cmd="$1" resolved="" cmd_dir=""
+    if [[ "$cmd" != */* ]]; then
+        resolved=$(type -P -- "$cmd" 2> /dev/null) || return 1
+    else
+        resolved="$cmd"
+    fi
+    [[ -n "$resolved" ]] || return 1
+    if [[ "$resolved" != /* ]]; then
+        if [[ "$resolved" == */* ]]; then
+            cmd_dir="${resolved%/*}"
+            cmd_dir=$(CDPATH='' cd -P -- "./$cmd_dir" 2> /dev/null && pwd -P) || return 1
+        else
+            cmd_dir=$(pwd -P) || return 1
+        fi
+        resolved="${cmd_dir%/}/${resolved##*/}"
+    fi
+    _INSTALLER_CMD_PATH_REPLY="$resolved"
+}
 
 # Inspect the first N entries only after a complete ZIP listing.
 # Return 0 for an installer, 1 for an ordinary/unreadable/corrupt ZIP;
@@ -79,7 +131,41 @@ is_installer_zip() {
     [[ ${#ZIP_LIST_CMD[@]} -gt 0 ]] || return 1
     duration=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_SHORT_QUERY_SEC" "$deadline") || return $?
     listing=$(create_temp_file) || return "$INSTALLER_EXIT_SCAN_FAILED"
-    run_with_timeout "$duration" "${ZIP_LIST_CMD[@]}" "$zip" > "$listing" 2> /dev/null || rc=$?
+    if [[ "$zip" == *"["* || "$zip" == *"*"* || "$zip" == *"?"* || "$zip" == *\\* || "$zip" == -* ]]; then
+        local base_arg="" dir=""
+        _installer_zip_escape_basename "${zip##*/}"
+        base_arg="$_INSTALLER_ZIP_LIST_ARG_REPLY"
+        if [[ "$zip" == */* ]]; then
+            dir="${zip%/*}"
+            if [[ -z "$dir" ]]; then
+                dir="/"
+            elif [[ "$dir" == "-" ]]; then
+                dir="./-"
+            fi
+            local zip_cmd_bin=""
+            if _installer_resolve_cmd_path "${ZIP_LIST_CMD[0]}"; then
+                zip_cmd_bin="$_INSTALLER_CMD_PATH_REPLY"
+                local -a zip_cmd=("$zip_cmd_bin")
+                if [[ ${#ZIP_LIST_CMD[@]} -gt 1 ]]; then
+                    zip_cmd+=("${ZIP_LIST_CMD[@]:1}")
+                fi
+                # Keep cd inside run_with_timeout so a stalled directory (e.g. a slow mount)
+                # shares the same timeout budget as the archive listing command.
+                # shellcheck disable=SC2016 # Evaluated by the bounded child shell.
+                run_with_timeout "$duration" /bin/bash -c '
+                    CDPATH="" cd -- "$1" > /dev/null 2>&1 || exit 1
+                    shift
+                    exec "$@"
+                ' bash "$dir" "${zip_cmd[@]}" "$base_arg" > "$listing" 2> /dev/null || rc=$?
+            else
+                rc=1
+            fi
+        else
+            run_with_timeout "$duration" "${ZIP_LIST_CMD[@]}" "$base_arg" > "$listing" 2> /dev/null || rc=$?
+        fi
+    else
+        run_with_timeout "$duration" "${ZIP_LIST_CMD[@]}" "$zip" > "$listing" 2> /dev/null || rc=$?
+    fi
     if [[ $rc -eq 0 ]]; then
         duration=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_SHORT_QUERY_SEC" "$deadline") || rc=$?
         if [[ $rc -eq 0 ]]; then
@@ -100,10 +186,10 @@ handle_candidate_file() {
 
     [[ -L "$file" ]] && return 0 # Skip symlinks explicitly
     case "$file" in
-        *.dmg | *.pkg | *.mpkg | *.iso | *.xip)
+        *.[dD][mM][gG] | *.[pP][kK][gG] | *.[mM][pP][kK][gG] | *.[iI][sS][oO] | *.[xX][iI][pP])
             printf '%s\0' "$file"
             ;;
-        *.zip)
+        *.[zZ][iI][pP])
             [[ -r "$file" ]] || return 0
             local zip_rc=0
             is_installer_zip "$file" "${2:-}" 2> /dev/null || zip_rc=$?
@@ -153,8 +239,8 @@ scan_installers_in_path() {
                 -e dmg -e pkg -e mpkg -e iso -e xip -e zip . "$path")
         else
             scan_command=(find -H "$path" -maxdepth "$max_depth" -type f
-                \( -name '*.dmg' -o -name '*.pkg' -o -name '*.mpkg'
-                -o -name '*.iso' -o -name '*.xip' -o -name '*.zip' \) -print0)
+                \( -iname '*.dmg' -o -iname '*.pkg' -o -iname '*.mpkg'
+                -o -iname '*.iso' -o -iname '*.xip' -o -iname '*.zip' \) -print0)
         fi
         # Redirect only the producer's diagnostics; the timeout supervisor owns
         # its stderr, including debug traces. exec preserves the producer status.
@@ -213,7 +299,7 @@ scan_all_installers() {
 
 # Initialize stats
 declare -i total_deleted=0
-declare -i total_size_freed_kb=0
+declare -i estimated_freed_bytes=0
 declare -i total_delete_failed=0
 
 # Global arrays for installer data
@@ -247,13 +333,6 @@ get_source_display() {
     esac
 }
 
-get_terminal_width() {
-    if [[ $TERMINAL_WIDTH -le 0 ]]; then
-        TERMINAL_WIDTH=$(tput cols 2> /dev/null || echo 80)
-    fi
-    echo "$TERMINAL_WIDTH"
-}
-
 # Escape terminal controls without changing the filesystem path.
 installer_display_text() {
     local text="$1"
@@ -268,13 +347,11 @@ format_installer_display() {
     local filename="$1"
     local size_str="$2"
     local source="$3"
+    local terminal_width="$4"
 
     filename=$(installer_display_text "$filename")
     source=$(installer_display_text "$source")
 
-    # Terminal width for alignment
-    local terminal_width
-    terminal_width=$(get_terminal_width)
     local fixed_width=24 # Reserve for size and source
     local available_width=$((terminal_width - fixed_width))
 
@@ -358,9 +435,6 @@ collect_installers() {
     fi
 
     if [[ ${#all_files[@]} -eq 0 ]]; then
-        if [[ "${IN_ALT_SCREEN:-0}" != "1" ]]; then
-            echo -e "${GREEN}${ICON_SUCCESS}${NC} No installer files to clean"
-        fi
         return 1
     fi
 
@@ -368,6 +442,10 @@ collect_installers() {
     if [[ -t 1 ]]; then
         start_inline_spinner "Calculating sizes..."
     fi
+
+    # Use one terminal width for every row in this scan.
+    local terminal_width
+    terminal_width=$(tput cols 2> /dev/null || echo 80)
 
     # Process each installer
     for file in "${all_files[@]}"; do
@@ -400,7 +478,7 @@ collect_installers() {
 
         # Format display with alignment
         local display
-        display=$(format_installer_display "$display_name" "$size_human" "$source")
+        display=$(format_installer_display "$display_name" "$size_human" "$source" "$terminal_width")
 
         # Store installer data in parallel arrays
         sizes+=("$file_size")
@@ -475,6 +553,13 @@ select_installers() {
         original_stty=$(stty -g 2> /dev/null || echo "")
     fi
 
+    local previous_exit_trap=""
+    local previous_int_trap=""
+    local previous_term_trap=""
+    previous_exit_trap=$(trap -p EXIT || true)
+    previous_int_trap=$(trap -p INT || true)
+    previous_term_trap=$(trap -p TERM || true)
+
     restore_terminal() {
         trap - EXIT INT TERM
         if [[ "${IN_ALT_SCREEN:-0}" == "1" ]]; then
@@ -485,11 +570,17 @@ select_installers() {
         if [[ -n "${original_stty:-}" ]]; then
             stty "${original_stty}" 2> /dev/null || stty sane 2> /dev/null || true
         fi
+        # eval: restore caller traps captured by $(trap -p)
+        [[ -n "$previous_exit_trap" ]] && eval "$previous_exit_trap"
+        [[ -n "$previous_int_trap" ]] && eval "$previous_int_trap"
+        [[ -n "$previous_term_trap" ]] && eval "$previous_term_trap"
     }
 
     # shellcheck disable=SC2329  # Function invoked indirectly via trap
     handle_interrupt() {
         restore_terminal
+        trap - EXIT
+        cleanup_temp_files
         exit 130
     }
 
@@ -537,7 +628,7 @@ select_installers() {
             scroll_indicator=" ${GRAY}[${current_pos}/${total_items}]${NC}"
         fi
 
-        printf "${PURPLE_BOLD}Select Installers to Remove${NC}%s ${GRAY}, ${selected_human}, ${selected_count} selected${NC}\n" "$scroll_indicator"
+        printf "${PURPLE_BOLD}Select Installers to Remove${NC}%s ${GRAY}· ${selected_human}, ${selected_count} selected${NC}\n" "$scroll_indicator"
         printf "%s\n" "$clear_line"
 
         # Calculate visible range
@@ -673,7 +764,7 @@ show_installer_menu() {
 
 reset_installer_delete_results() {
     total_deleted=0
-    total_size_freed_kb=0
+    estimated_freed_bytes=0
     total_delete_failed=0
     INSTALLER_DELETE_FAILURES=()
 }
@@ -692,12 +783,15 @@ record_installer_delete_failure() {
     total_delete_failed=$((total_delete_failed + 1))
 }
 
-installer_file_size_bytes() {
-    local file_path="$1"
-    local file_size duration
+installer_file_stat() {
+    local duration
+    duration=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "${3:-}") || return $?
+    run_with_timeout "$duration" "$STAT_BSD" -f "$2" "$1" < /dev/null 2> /dev/null
+}
 
-    duration=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "${2:-}") || return $?
-    file_size=$(run_with_timeout "$duration" "$STAT_BSD" -f%z "$file_path" < /dev/null 2> /dev/null) || return $?
+installer_file_size_bytes() {
+    local file_size
+    file_size=$(installer_file_stat "$1" '%z' "${2:-}") || return $?
     [[ "$file_size" =~ ^[0-9]+$ ]] || return 1
     printf '%s\n' "$file_size"
 }
@@ -761,8 +855,11 @@ execute_installer_delete_plan() {
             continue
         fi
 
-        local current_size size_rc=0
-        current_size=$(installer_file_size_bytes "$file_path") || size_rc=$?
+        local file_stat size_rc=0
+        file_stat=$(installer_file_stat "$file_path" '%z %b %l') || size_rc=$?
+        if [[ $size_rc -eq 0 && ! "$file_stat" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+            size_rc=1
+        fi
         if [[ $size_rc -ne 0 ]]; then
             record_installer_delete_failure "$file_path" "size unavailable"
             if mole_rc_timeout_or_signal "$size_rc" && ! mole_rc_timeout "$size_rc"; then
@@ -770,6 +867,7 @@ execute_installer_delete_plan() {
             fi
             continue
         fi
+        local current_size="${BASH_REMATCH[1]}" allocated_blocks="${BASH_REMATCH[2]}" link_count="${BASH_REMATCH[3]}"
         if [[ "$current_size" != "$planned_size" ]]; then
             record_installer_delete_failure "$file_path" "changed since scan"
             continue
@@ -777,7 +875,10 @@ execute_installer_delete_plan() {
 
         if mole_delete "$file_path" false "$planned_identity"; then
             if [[ "${MOLE_DRY_RUN:-0}" == "1" ]] || [[ ! -e "$file_path" && ! -L "$file_path" ]]; then
-                total_size_freed_kb=$((total_size_freed_kb + ((current_size + 1023) / 1024)))
+                # Other names may still reference these blocks after removal.
+                if [[ $link_count -eq 1 ]]; then
+                    estimated_freed_bytes=$((estimated_freed_bytes + allocated_blocks * 512))
+                fi
                 total_deleted=$((total_deleted + 1))
             else
                 record_installer_delete_failure "$file_path" "still exists"
@@ -914,6 +1015,23 @@ perform_installers() {
         return 2 # Nothing to clean
     fi
 
+    # Without a terminal there is nobody to choose: list and stop, as slim does.
+    if [[ "${MOLE_TEST_MODE:-0}" != "1" ]] && [[ ! -t 0 || ! -t 1 ]]; then
+        if [[ -t 1 ]]; then
+            leave_alt_screen
+            IN_ALT_SCREEN=0
+        fi
+        local display_row
+        for display_row in "${DISPLAY_NAMES[@]}"; do
+            printf '  %s\n' "$display_row"
+        done
+        printf '\n'
+        if [[ "${MOLE_DRY_RUN:-0}" != "1" ]]; then
+            printf 'Run glimwell installer in a terminal to choose files.\n'
+        fi
+        return 2
+    fi
+
     # Show menu
     if ! show_installer_menu; then
         if [[ -t 1 ]]; then
@@ -951,13 +1069,13 @@ show_summary() {
     fi
 
     if [[ $total_deleted -gt 0 ]]; then
-        local freed_mb
-        freed_mb=$(echo "$total_size_freed_kb" | awk '{printf "%.2f", $1/1024}')
+        local freed_human
+        freed_human=$(bytes_to_human "$estimated_freed_bytes")
 
         if [[ "$dry_run_mode" == "1" ]]; then
-            summary_details+=("Would remove ${GREEN}$total_deleted${NC} installers, free ${GREEN}${freed_mb}MB${NC}")
+            summary_details+=("Would remove ${GREEN}$total_deleted${NC} installers, free ${GREEN}${freed_human}${NC}")
         else
-            summary_details+=("Removed ${GREEN}$total_deleted${NC} installers, freed ${GREEN}${freed_mb}MB${NC}")
+            summary_details+=("Removed ${GREEN}$total_deleted${NC} installers, freed ${GREEN}${freed_human}${NC}")
             if [[ $total_delete_failed -eq 0 ]]; then
                 summary_details+=("Your Mac is cleaner now!")
             fi
@@ -1044,7 +1162,7 @@ main() {
             printf '\n'
             ;;
         2)
-            # Already handled by collect_installers
+            # Already reported by perform_installers
             ;;
         *)
             # A timeout or signal in the delete phase stops before later

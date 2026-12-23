@@ -82,6 +82,23 @@ EOF
     [ "$status" -eq 0 ]
 }
 
+@test "bundle_has_installed_app reads a flat bundle with its plist at the bundle root (#2044)" {
+    local app="$FAKE_APPS/NetBird UI.app"
+    make_app "$app" io.netbird.client
+    mv "$app/Contents/Info.plist" "$app/Info.plist"
+    rmdir "$app/Contents"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string netbird-ui" "$app/Info.plist"
+    printf '#!/bin/sh\n' > "$app/netbird-ui"
+    chmod +x "$app/netbird-ui"
+
+    run env FAKE_APPS="$FAKE_APPS" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<EOF
+$(prelude)
+bundle_has_installed_app "io.netbird.client"
+EOF
+
+    [ "$status" -eq 0 ]
+}
+
 @test "bundle_has_installed_app finds a mixed-case app bundle suffix" {
     make_app "$FAKE_APPS/KeePassXC.APP" "org.keepassxc.KeePassXC"
 
@@ -145,6 +162,51 @@ bundle_has_installed_app "com.ghost.app"
 EOF
 
     [ "$status" -ne 0 ]
+}
+
+@test "bundle_has_installed_app reads every Info.plist of a root in one plutil call" {
+    make_app "$FAKE_APPS/Alpha.app" "com.example.alpha"
+    make_app "$FAKE_APPS/Beta.app" "com.example.beta"
+    make_app "$FAKE_APPS/Gamma.app" "com.example.gamma"
+    local plutil_log="$FAKE_HOME/plutil.log"
+    # run_with_timeout hands plutil to a timeout binary, so count calls with a
+    # PATH wrapper; a shell function would never be reached.
+    mkdir -p "$FAKE_HOME/bin"
+    cat > "$FAKE_HOME/bin/plutil" <<'SH'
+#!/bin/bash
+printf 'call\n' >> "$PLUTIL_LOG"
+exec /usr/bin/plutil "$@"
+SH
+    chmod +x "$FAKE_HOME/bin/plutil"
+
+    run env PATH="$FAKE_HOME/bin:$PATH" FAKE_APPS="$FAKE_APPS" PLUTIL_LOG="$plutil_log" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<EOF
+$(prelude)
+rc=0
+bundle_has_installed_app "com.example.beta" || rc=\$?
+printf 'BETA=%s\n' "\$rc"
+rc=0
+bundle_has_installed_app "com.ghost.app" || rc=\$?
+printf 'GHOST=%s\n' "\$rc"
+EOF
+
+    [ "$status" -eq 0 ] || return 1
+    [[ "$output" == *"BETA=0"* ]] || return 1
+    [[ "$output" == *"GHOST=1"* ]] || return 1
+    [ "$(wc -l < "$plutil_log" | tr -d ' ')" -eq 2 ]
+}
+
+@test "bundle_has_installed_app keeps an app root unknown when one Info.plist has no identifier" {
+    make_app "$FAKE_APPS/Alpha.app" "com.example.alpha"
+    mkdir -p "$FAKE_APPS/Broken.app/Contents"
+    printf 'not a plist' > "$FAKE_APPS/Broken.app/Contents/Info.plist"
+    make_app "$FAKE_APPS/Gamma.app" "com.example.gamma"
+
+    run env FAKE_APPS="$FAKE_APPS" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<EOF
+$(prelude)
+bundle_has_installed_app "com.ghost.app"
+EOF
+
+    [ "$status" -eq 0 ]
 }
 
 @test "bundle_has_installed_app finds parent app via .helper suffix (issue #753)" {
@@ -233,6 +295,28 @@ bundle_has_installed_app "com.microsoft.autoupdate.helper"
 EOF
 
     [ "$status" -eq 0 ]
+}
+
+@test "bundle_has_installed_app maps the V3 Office licensing helper to the Office apps (#2140)" {
+    make_app "$FAKE_APPS/Microsoft Word.app" "com.microsoft.Word"
+
+    run env FAKE_APPS="$FAKE_APPS" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<EOF
+$(prelude)
+bundle_has_installed_app "com.microsoft.office.licensingV3.helper"
+EOF
+
+    [ "$status" -eq 0 ]
+}
+
+@test "the Office licensing helper has no owner when only Teams is installed (#2140)" {
+    make_app "$FAKE_APPS/Microsoft Teams.app" "com.microsoft.teams2"
+
+    run env FAKE_APPS="$FAKE_APPS" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<EOF
+$(prelude)
+bundle_has_installed_app "com.microsoft.office.licensingV3.helper"
+EOF
+
+    [ "$status" -ne 0 ]
 }
 
 @test "bundle_has_installed_app does not use broad Microsoft vendor prefix" {
@@ -390,6 +474,36 @@ EOF
     [[ "$output" == *"RC=130"* ]]
 }
 
+@test "bundle_has_installed_app keeps a helper whose app root sits behind a folder it cannot search" {
+    [[ ${EUID:-$(id -u)} -ne 0 ]] || skip "root searches every folder"
+    make_app "$FAKE_APPS/SomeoneElse.app" "com.example.someone"
+    mkdir -p "$FAKE_HOME/locked/Apps"
+    : > "$FAKE_HOME/plainfile"
+
+    run env FAKE_APPS="$FAKE_APPS" FAKE_HOME="$FAKE_HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+mdfind() { return 0; }
+export -f mdfind
+# Proven gone (ENOENT, ENOTDIR): the scan is complete and finds no app.
+_MOLE_BUNDLE_RESOLVER_APP_ROOTS=("$FAKE_APPS" "$FAKE_HOME/no-such-root" "$FAKE_HOME/plainfile/Apps")
+rc=0
+bundle_has_installed_app "com.example.orphanprobe.helper" "$((SECONDS + 5))" || rc=$?
+echo "COMPLETE=$rc"
+chmod 000 "$FAKE_HOME/locked"
+_MOLE_BUNDLE_RESOLVER_APP_ROOTS=("$FAKE_APPS" "$FAKE_HOME/locked/Apps")
+rc=0
+bundle_has_installed_app "com.example.orphanprobe.helper" "$((SECONDS + 5))" || rc=$?
+chmod 755 "$FAKE_HOME/locked"
+echo "UNSEARCHABLE=$rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"COMPLETE=1"* ]] || return 1
+    # The parent app may be in the root nobody could look into.
+    [[ "$output" == *"UNSEARCHABLE=0"* ]] || return 1
+}
+
 @test "bundle_has_installed_app covers nested Homebrew Caskroom apps" {
     local cask_root="$HOME/Caskroom"
     make_app "$cask_root/example/1.2.3/Example.app" "com.example.caskroom"
@@ -404,4 +518,78 @@ bundle_has_installed_app "com.example.caskroom" "$((SECONDS + 5))"
 EOF
 
     [ "$status" -eq 0 ]
+}
+
+@test "bundle_has_installed_app asks Spotlight for a helper's parent id too" {
+    # A helper's app installed outside every scanned root answers Spotlight
+    # only to its own id, so com.example.thing.helper must also ask for
+    # com.example.thing.
+    # shellcheck disable=SC2016  # The mdfind stub expands its own arguments.
+    mole_test_fake_command mdfind 'case "$1" in
+    *"== '"'"'com.example.thing'"'"'c"*) echo "/Users/someone/Downloads/Thing.app" ;;
+esac'
+    run env HOME="$FAKE_HOME" FAKE_APPS="$FAKE_APPS" PROJECT_ROOT="$PROJECT_ROOT" PATH="$PATH" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/timeout.sh"
+source "$PROJECT_ROOT/lib/core/bundle_resolver.sh"
+_MOLE_BUNDLE_RESOLVER_APP_ROOTS=("$FAKE_APPS")
+rc=0
+bundle_has_installed_app "com.example.thing.helper" || rc=$?
+echo "RC:$rc"
+rc=0
+bundle_has_installed_app "com.example.other.helper" || rc=$?
+echo "OTHER:$rc"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC:0"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"OTHER:1"* ]] || { echo "$output"; return 1; }
+}
+
+@test "mole_spotlight_answers_bundle_queries needs Finder in Spotlight's answer" {
+    local answer
+    for answer in finder empty fail; do
+        case "$answer" in
+            finder)
+                # shellcheck disable=SC2016  # The mdfind stub expands its own arguments.
+                mole_test_fake_command mdfind '[ "$1" = -onlyin ] && [ "$2" = /System/Library/CoreServices ] && echo /System/Library/CoreServices/Finder.app'
+                ;;
+            empty) mole_test_fake_command mdfind 'exit 0' ;;
+            fail) mole_test_fake_command mdfind 'echo /System/Library/CoreServices/Finder.app; exit 1' ;;
+        esac
+        run env PROJECT_ROOT="$PROJECT_ROOT" PATH="$PATH" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/timeout.sh"
+source "$PROJECT_ROOT/lib/core/bundle_resolver.sh"
+rc=0
+mole_spotlight_answers_bundle_queries || rc=$?
+echo "RC:$rc"
+EOF
+        [ "$status" -eq 0 ] || { echo "$answer: $output"; return 1; }
+        if [[ "$answer" == finder ]]; then
+            [[ "$output" == *"RC:0"* ]] || { echo "$answer: $output"; return 1; }
+        else
+            [[ "$output" == *"RC:1"* ]] || { echo "$answer: $output"; return 1; }
+        fi
+    done
+}
+
+@test "bundle_has_installed_app maps multi-digit Microsoft Office licensing helpers (V10+)" {
+    mkdir -p "$HOME/FakeApps/Microsoft Word.app/Contents"
+    cat > "$HOME/FakeApps/Microsoft Word.app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.microsoft.Word</string></dict></plist>
+PLIST
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/base.sh"
+source "$PROJECT_ROOT/lib/core/timeout.sh"
+source "$PROJECT_ROOT/lib/core/bundle_resolver.sh"
+_MOLE_BUNDLE_RESOLVER_APP_ROOTS=("$HOME/FakeApps")
+_MOLE_SPOTLIGHT_OK="false"
+bundle_has_installed_app "com.microsoft.office.licensingV10.helper"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

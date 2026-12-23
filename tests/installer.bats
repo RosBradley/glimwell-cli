@@ -32,6 +32,23 @@ setup() {
 	rm -rf "${HOME:?}/Documents"/*
 }
 
+@test "installer collection probes terminal width once for all rows" {
+    touch "$HOME/Downloads/first.dmg" "$HOME/Downloads/second.pkg" "$HOME/Downloads/third.iso"
+    export INSTALLER_WIDTH_TRACE="$BATS_TEST_TMPDIR/terminal-width"
+    # shellcheck disable=SC2016 # The fake command runs in a child shell.
+    mole_test_fake_command tput 'if [[ "$1" == cols ]]; then printf "%s\n" cols >> "$INSTALLER_WIDTH_TRACE"; echo 61; fi'
+
+    run env MOLE_TEST_MODE=1 /bin/bash -euo pipefail -s -- "$PROJECT_ROOT/bin/installer.sh" << 'EOF'
+source "$1"
+collect_installers
+printf "%s\n" "${DISPLAY_NAMES[@]}"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *first.dmg* && "$output" == *second.pkg* && "$output" == *third.iso* ]] || return 1
+    [ "$(cat "$INSTALLER_WIDTH_TRACE")" = cols ]
+}
+
 # Test arguments
 
 @test "installer.sh rejects unknown options" {
@@ -46,6 +63,41 @@ setup() {
 
 	[[ "$status" -eq 0 || "$status" -eq 2 ]] || return 1
 	[[ "$output" == *"DRY RUN MODE"* ]]
+}
+
+@test "installer dry-run without a terminal lists the installers instead of drawing the menu" {
+	printf 'dmg' > "$HOME/Downloads/Foo-1.2.dmg"
+	printf 'pkg' > "$HOME/Downloads/bar.pkg"
+
+	run env HOME="$HOME" TERM="xterm-256color" "$PROJECT_ROOT/bin/installer.sh" --dry-run < /dev/null
+
+	[ "$status" -eq 0 ] || return 1
+	[[ "$output" == *"Foo-1.2.dmg"* ]] || return 1
+	[[ "$output" == *"bar.pkg"* ]] || return 1
+	[[ "$output" != *"Select Installers"* ]] || return 1
+	[[ "$output" != *$'\033[2K'* ]] || return 1
+	[[ -f "$HOME/Downloads/Foo-1.2.dmg" && -f "$HOME/Downloads/bar.pkg" ]]
+}
+
+@test "installer without a terminal lists, asks for a terminal and removes nothing" {
+	printf 'dmg' > "$HOME/Downloads/Foo-1.2.dmg"
+
+	run env HOME="$HOME" TERM="xterm-256color" "$PROJECT_ROOT/bin/installer.sh" < /dev/null
+
+	[ "$status" -eq 0 ] || return 1
+	[[ "$output" == *"Foo-1.2.dmg"* ]] || return 1
+	[[ "$output" == *"Run glimwell installer in a terminal to choose files."* ]] || return 1
+	[[ "$output" != *"Select Installers"* ]] || return 1
+	[[ -f "$HOME/Downloads/Foo-1.2.dmg" ]]
+}
+
+@test "installer without a terminal reports an empty scan once" {
+	run env HOME="$HOME" TERM="xterm-256color" "$PROJECT_ROOT/bin/installer.sh" --dry-run < /dev/null
+
+	[ "$status" -eq 0 ] || return 1
+	local empty_lines
+	empty_lines=$(grep -c "No installer files to clean" <<< "$output" || true)
+	[ "$empty_lines" -eq 1 ]
 }
 
 # Test scan_installers_in_path function directly
@@ -295,7 +347,7 @@ setup() {
         MOLE_SELECTION_RESULT="0,1"
 
         delete_selected_installers < <(printf "\n")
-        printf "deleted=%s failed=%s freed=%s\n" "$total_deleted" "${total_delete_failed:-0}" "$total_size_freed_kb"
+        printf "deleted=%s failed=%s freed=%s\n" "$total_deleted" "${total_delete_failed:-0}" "$estimated_freed_bytes"
         [[ ! -e "$2" ]] || return 1
         [[ ! -e "$3" ]] || return 1
         grep -F "[installer] REMOVED $2" "$HOME/Library/Logs/mole/operations.log" > /dev/null
@@ -399,6 +451,56 @@ setup() {
 	[[ "$output" == *"Grew.dmg (changed since scan)"* ]]
 }
 
+@test "installer dry run estimates disk allocation for a sparse image" {
+    local disk="$HOME/Downloads/Sparse.iso"
+    local expected_bytes
+    /bin/dd if=/dev/zero of="$disk" bs=4096 count=1 seek=262143 2>/dev/null
+    expected_bytes=$(( $(/usr/bin/stat -f %b "$disk") * 512 ))
+    [ "$expected_bytes" -gt 0 ] || return 1
+    [ "$expected_bytes" -lt 1048576 ] || return 1
+
+    # shellcheck disable=SC2016 # The child shell reads positional arguments and its fixture HOME.
+    run env HOME="$HOME" NO_COLOR=1 MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 MOLE_DRY_RUN=1 /bin/bash -euo pipefail -c '
+        source "$1"
+        INSTALLER_PATHS=("$2")
+        INSTALLER_SIZES=(1073741824)
+        MOLE_SELECTION_RESULT=0
+        delete_selected_installers < <(printf "\n")
+        show_summary
+        printf "expected allocation: %s\n" "$(bytes_to_human "$3")"
+    ' bash "$PROJECT_ROOT/bin/installer.sh" "$disk" "$expected_bytes"
+
+    [ "$status" -eq 0 ]
+    local expected="${output##*expected allocation: }"
+    [[ "$output" == *"Would remove 1 installers, free $expected"* ]] || { echo "$output"; return 1; }
+    [ -f "$disk" ]
+}
+
+@test "installer preview counts ordinary allocation and excludes a shared inode" {
+    local ordinary="$HOME/Downloads/Ordinary.iso"
+    local linked="$HOME/Downloads/Shared.iso"
+    local kept="$HOME/Documents/StillHere.iso"
+    /bin/dd if=/dev/zero of="$ordinary" bs=4096 count=4 2>/dev/null
+    /bin/dd if=/dev/zero of="$linked" bs=4096 count=4 2>/dev/null
+    /bin/ln "$linked" "$kept"
+    local expected_bytes
+    expected_bytes=$(( $(/usr/bin/stat -f %b "$ordinary") * 512 ))
+    [ "$expected_bytes" -gt 0 ] || return 1
+
+    # shellcheck disable=SC2016 # The child shell reads positional arguments.
+    run env MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 MOLE_DRY_RUN=1 /bin/bash -euo pipefail -c '
+        source "$1"
+        INSTALLER_PATHS=("$2" "$3")
+        INSTALLER_SIZES=(16384 16384)
+        MOLE_SELECTION_RESULT="0,1"
+        delete_selected_installers < <(printf "\n")
+        [[ $total_deleted -eq 2 && $estimated_freed_bytes -eq $4 ]]
+    ' bash "$PROJECT_ROOT/bin/installer.sh" "$ordinary" "$linked" "$expected_bytes"
+
+    [ "$status" -eq 0 ] || return 1
+    [ -f "$ordinary" ] && [ -f "$linked" ] && [ -f "$kept" ]
+}
+
 @test "show_summary reports installer delete failures" {
 	# shellcheck disable=SC2016
 	run env HOME="$HOME" TERM="$TERM" /bin/bash -euo pipefail -c '
@@ -406,7 +508,7 @@ setup() {
         source "$1"
 
         total_deleted=1
-        total_size_freed_kb=1
+        estimated_freed_bytes=1
         total_delete_failed=2
         INSTALLER_DELETE_FAILURES=("$HOME/Downloads/Blocked.dmg (protected path)" "$HOME/Downloads/Stale.pkg (still exists)")
 
@@ -566,20 +668,46 @@ setup() {
             INSTALLER_SIZES=(3)
             build_installer_delete_plan 0
             [[ "$3" != dry ]] || export MOLE_DRY_RUN=1
-            installer_file_size_bytes() {
+            installer_file_stat() {
                 /bin/mv "$target" "${target}.original"
                 /bin/mv "${target%/*}/replacement.dmg" "$target"
-                printf "3\n"
+                printf "3 8 1\n"
             }
             rc=0
             execute_installer_delete_plan || rc=$?
             [[ $rc -eq $INSTALLER_EXIT_INCOMPLETE ]] || exit 1
-            [[ $total_deleted -eq 0 && $total_size_freed_kb -eq 0 && $total_delete_failed -eq 1 ]] || exit 1
+            [[ $total_deleted -eq 0 && $estimated_freed_bytes -eq 0 && $total_delete_failed -eq 1 ]] || exit 1
             [[ -f "$target" && -f "${target}.original" ]] || exit 1
             [[ "$(cat "$target")" == new ]] || exit 1
             [[ "$(cat "${target}.original")" == old ]] || exit 1
             grep -F "identity-changed" "$MOLE_DELETE_LOG" >/dev/null
         ' bash "$PROJECT_ROOT/bin/installer.sh" "$fixture_root" "$mode"
         [ "$status" -eq 0 ] || return 1
+    done
+}
+
+@test "select_installers preserves caller EXIT, INT, and TERM traps" {
+    local key
+    for key in $'\n' q; do
+        # shellcheck disable=SC2016
+        run env HOME="$HOME" TERM="$TERM" MOLE_TEST_MODE=1 /bin/bash -c '
+            source "$1"
+            INSTALLER_SIZES=(7)
+            caller_exit() { echo CALLER_EXIT_RAN; }
+            caller_int() { echo CALLER_INT_RAN; }
+            caller_term() { echo CALLER_TERM_RAN; }
+            trap caller_exit EXIT
+            trap caller_int INT
+            trap caller_term TERM
+            select_installers "Fixture.dmg" || true
+            trap -p EXIT
+            trap -p INT
+            trap -p TERM
+        ' bash "$PROJECT_ROOT/bin/installer.sh" < <(printf '%s' "$key")
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+        [[ "$output" == *"caller_exit"* ]] || { echo "missing EXIT trap: $output"; return 1; }
+        [[ "$output" == *"caller_int"* ]] || { echo "missing INT trap: $output"; return 1; }
+        [[ "$output" == *"caller_term"* ]] || { echo "missing TERM trap: $output"; return 1; }
+        [[ "$output" == *"CALLER_EXIT_RAN"* ]] || { echo "EXIT trap did not run: $output"; return 1; }
     done
 }

@@ -15,7 +15,11 @@ fi
 export LC_ALL=C
 export LANG=C
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_mole_src="${BASH_SOURCE[0]}"
+_mole_dir="${_mole_src%/*}"
+[[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+SCRIPT_DIR="$(cd "$_mole_dir" && pwd)"
+unset _mole_src _mole_dir
 source "$SCRIPT_DIR/../lib/core/common.sh"
 
 source "$SCRIPT_DIR/../lib/core/sudo.sh"
@@ -34,6 +38,7 @@ if [[ "${MOLE_DRY_RUN:-0}" == "1" ]]; then
     DRY_RUN=true
 fi
 PROTECT_FINDER_METADATA=false
+PROTECT_DS_STORE=false
 EXTERNAL_VOLUME_TARGET=""
 # glimwell: --json and --only, the Glimwell app's interface (lib/glimwell/clean_json.sh).
 # A selection left in the environment never narrows a run that did not ask for one.
@@ -97,7 +102,11 @@ prepare_clean_preview_file() {
         MOLE_TEMP_FILES+=("$CLEAN_PREVIEW_STAGING_FILE")
         EXPORT_LIST_FILE="$CLEAN_PREVIEW_STAGING_FILE"
     else
-        ensure_user_file "$EXPORT_LIST_FILE"
+        ensure_user_file "$EXPORT_LIST_FILE" 2> /dev/null
+        # Only the exported copy is optional. Keep the accounting ledger mandatory.
+        if [[ ! -f "$EXPORT_LIST_FILE" || ! -w "$EXPORT_LIST_FILE" ]]; then
+            EXPORT_LIST_FILE=/dev/null
+        fi
     fi
 
     CLEAN_PREVIEW_LEDGER_FILE=$(create_temp_file) || return 1
@@ -118,6 +127,7 @@ run_clean_preview_as_invoking_user() {
 }
 
 publish_clean_preview_file() {
+    [[ "$EXPORT_LIST_FILE" != /dev/null ]] || return 1
     [[ -n "$CLEAN_PREVIEW_STAGING_FILE" ]] || return 0
     [[ -f "$CLEAN_PREVIEW_STAGING_FILE" && ! -L "$CLEAN_PREVIEW_STAGING_FILE" && -O "$CLEAN_PREVIEW_STAGING_FILE" ]] || return 1
     [[ -n "${SUDO_USER:-}" && "${SUDO_USER:-}" != "root" ]] || return 1
@@ -138,7 +148,8 @@ if [[ ${#WHITELIST_PATTERNS[@]} -gt 0 ]]; then
     for entry in "${WHITELIST_PATTERNS[@]}"; do
         if [[ "$entry" == "$FINDER_METADATA_SENTINEL" ]]; then
             PROTECT_FINDER_METADATA=true
-            break
+        elif [[ "$entry" == "$DS_STORE_SENTINEL" ]]; then
+            PROTECT_DS_STORE=true
         fi
     done
 fi
@@ -190,6 +201,42 @@ format_deferred_cleanup_families() {
     printf '%s\n' "$output"
 }
 
+# The critical-disk thresholds of `mo status` (diskIsCritical in
+# cmd/status/metrics_health.go), which Mole Mac and Mole for Windows share: at
+# least 90% used with under 30 GB (decimal) free. Clean applies them to the df
+# reading its Free space line prints. `mo status` reads the startup disk through
+# Finder, which counts purgeable space as free, so near the line the two can
+# disagree; the hint follows the number printed right above it.
+readonly MOLE_DISK_CRITICAL_PERCENT=90
+readonly MOLE_DISK_CRITICAL_FREE_KB=29296875
+
+# Print "<total_kb> <free_kb>" for the system volume from one df row, the
+# columns get_free_space_kb reads its free space from.
+_clean_system_disk_kb() {
+    local disk_kb total_kb="" free_kb=""
+    disk_kb=$(command df -Pk "$(get_free_space_target)" 2> /dev/null | awk 'NR==2 {print $2, $4}') || return 1
+    read -r total_kb free_kb <<< "$disk_kb"
+    [[ "$total_kb" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || return 1
+    printf '%s %s\n' "$total_kb" "$free_kb"
+}
+
+# When a finished cleanup leaves the system volume critical, say where the rest
+# of the space is looked up. Clean removes caches and leftovers only; movies,
+# repositories and downloads stay, so a nearly full disk after a run reads as
+# Mole missing things. Clean cannot list the biggest folders itself: sizing
+# HOME took 65s on a 230GB Mac, and walking Desktop, Documents or Downloads
+# raises the privacy prompts clean avoids. `mo analyze` is the disk explorer.
+# $1 and $2 are the total and free 1K blocks the Free space line printed.
+show_critical_disk_analyze_hint() {
+    local total_kb="$1" free_kb="$2"
+    [[ "$total_kb" =~ ^[0-9]+$ && "$free_kb" =~ ^[0-9]+$ ]] || return 0
+    [[ $total_kb -gt 0 && $free_kb -le $total_kb ]] || return 0
+    [[ $free_kb -lt $MOLE_DISK_CRITICAL_FREE_KB ]] || return 0
+    local used_percent=$(((total_kb - free_kb) * 100 / total_kb))
+    [[ $used_percent -ge $MOLE_DISK_CRITICAL_PERCENT ]] || return 0
+    printf '\n%s\n' "${YELLOW}${ICON_REVIEW}${NC} Disk still ${used_percent}% full, run ${GRAY}glimwell analyze${NC} to see the biggest folders"
+}
+
 # shellcheck disable=SC2329
 register_dry_run_cleanup_target() {
     # Full clean runs deduplicate the file-backed ledger in one linear pass.
@@ -200,7 +247,7 @@ register_dry_run_cleanup_target() {
 
     local path="$1"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     if [[ ${#DRY_RUN_SEEN_IDENTITIES[@]} -gt 0 ]] && mole_identity_in_list "$identity" "${DRY_RUN_SEEN_IDENTITIES[@]}"; then
         return 1
@@ -220,7 +267,7 @@ append_dry_run_cleanup_target() {
     local item_count="${3:-1}"
     local size_known="${4:-true}"
     local identity
-    identity=$(mole_path_identity "$path")
+    mole_path_identity "$path" identity
 
     [[ "$size_kb" =~ ^[0-9]+$ ]] || {
         size_kb=0
@@ -262,17 +309,17 @@ record_dry_run_cleanup_target() {
         return "$pending_clean_cancel"
     fi
     if [[ "${_MOLE_DRY_RUN_TARGET_PREVALIDATED:-false}" != "true" ]]; then
-        if declare -f should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
+        if declare -F should_protect_path > /dev/null 2>&1 && should_protect_path "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
+        if declare -F is_path_whitelisted > /dev/null 2>&1 && is_path_whitelisted "$path" 2> /dev/null; then
             return 1
         fi
-        if declare -f holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
+        if declare -F holds_compiled_model_cache > /dev/null 2>&1 && holds_compiled_model_cache "$path" 2> /dev/null; then
             return 1
         fi
         # Keep preview eligibility identical to real cleanup (#1390 / PR #1391).
-        if declare -f _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
+        if declare -F _mole_should_refuse_live_user_cache_path > /dev/null 2>&1; then
             local live_cache_state=0
             _mole_should_refuse_live_user_cache_path "$path" || live_cache_state=$?
             if [[ $live_cache_state -eq 0 || $live_cache_state -eq 2 ]]; then
@@ -283,9 +330,9 @@ record_dry_run_cleanup_target() {
                 return "$live_cache_state"
             fi
         fi
-        if declare -f _mole_is_sqlite_database_path > /dev/null 2>&1 &&
+        if declare -F _mole_is_sqlite_database_path > /dev/null 2>&1 &&
             _mole_is_sqlite_database_path "$path" &&
-            declare -f _mole_sqlite_database_in_use > /dev/null 2>&1; then
+            declare -F _mole_sqlite_database_in_use > /dev/null 2>&1; then
             local sqlite_state=0
             _mole_sqlite_database_in_use "$path" || sqlite_state=$?
             if [[ $sqlite_state -eq 0 || $sqlite_state -eq 2 ]]; then
@@ -294,6 +341,18 @@ record_dry_run_cleanup_target() {
             if mole_rc_timeout_or_signal "$sqlite_state"; then
                 _mole_record_clean_cancellation "$sqlite_state"
                 return "$sqlite_state"
+            fi
+        fi
+        if declare -F _mole_incomplete_download_open_state > /dev/null 2>&1 &&
+            { _mole_is_incomplete_download_path "$path" || _mole_is_electron_updater_cache_dir "$path"; }; then
+            local download_open_state=0
+            _mole_incomplete_download_open_state "$path" || download_open_state=$?
+            if [[ $download_open_state -eq 0 || $download_open_state -eq 2 ]]; then
+                return 1
+            fi
+            if mole_rc_timeout_or_signal "$download_open_state"; then
+                _mole_record_clean_cancellation "$download_open_state"
+                return "$download_open_state"
             fi
         fi
     fi
@@ -323,8 +382,13 @@ emit_deduplicated_dry_run_ledger() {
         return 0
     fi
 
-    local perl_bin=""
-    perl_bin=$(command -v perl 2> /dev/null || true)
+    # The system perl first, as lib/core/timeout.sh resolves it: a PATH perl
+    # can be a plenv, asdf or perlbrew shim that exits 127 with no version
+    # selected, and the preview then counted nothing and said "already clean".
+    local perl_bin="${MO_TIMEOUT_PERL_BIN:-}"
+    if [[ -z "$perl_bin" || ! -x "$perl_bin" ]]; then
+        perl_bin=$(command -v perl 2> /dev/null || true)
+    fi
     if [[ -n "$perl_bin" && -x "$perl_bin" ]]; then
         # shellcheck disable=SC2016  # Embedded Perl uses Perl variables inside single quotes.
         "$perl_bin" -e '
@@ -575,11 +639,16 @@ read_clean_sudo_password_remainder() {
         IFS= read -r -s remainder || true
     fi
 
+    # Strip trailing CR and bracketed-paste end marker if the user pasted.
+    remainder="${remainder%$'\r'}"
+    remainder="${remainder%$'\x1b[201~'}"
+    remainder="${remainder%$'\r'}"
     printf -v "$__remainder_var" '%s' "$remainder"
 }
 
 prompt_for_system_clean() {
     local prompt_attempt=0
+    mole_report_program_status blocked permission
     while true; do
         echo -ne "${PURPLE}${ICON_ARROW}${NC} System caches need sudo. ${GREEN}Enter${NC} continue, ${GRAY}Space${NC} skip: "
 
@@ -591,6 +660,7 @@ prompt_for_system_clean() {
         if [[ "$choice" == "QUIT" ]]; then
             echo -e " ${GRAY}Canceled${NC}"
             glimwell_note_cancel
+            CLEAN_STATUS_ON_SUCCESS=idle
             exit 0
         fi
 
@@ -601,6 +671,7 @@ prompt_for_system_clean() {
             break
         elif [[ "$choice" == "ENTER" ]]; then
             printf "\r\033[K" # Clear the prompt line
+            mole_report_program_status blocked auth
             if ensure_sudo_session "System cleanup requires admin access"; then
                 SYSTEM_CLEAN=true
                 echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
@@ -614,6 +685,7 @@ prompt_for_system_clean() {
         elif [[ "$choice" == CHAR:* ]]; then
             local typed_password="${choice#CHAR:}"
             local password_remainder=""
+            mole_report_program_status blocked auth
             read_clean_sudo_password_remainder password_remainder
             typed_password="${typed_password}${password_remainder}"
 
@@ -623,9 +695,19 @@ prompt_for_system_clean() {
                 echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
                 echo ""
             else
-                SYSTEM_CLEAN=false
-                echo ""
-                echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                unset typed_password password_remainder
+                # Direct first-key input can miss on a typo, first-char backspace,
+                # or pasted escape wrapper while sudo -S hides stderr; hand off to
+                # native sudo -v for standard retries, Touch ID, and real errors.
+                if ensure_sudo_session "System cleanup requires admin access"; then
+                    SYSTEM_CLEAN=true
+                    echo -e "${GREEN}${ICON_SUCCESS}${NC} Admin access granted"
+                    echo ""
+                else
+                    SYSTEM_CLEAN=false
+                    echo ""
+                    echo -e "${YELLOW}Authentication failed${NC}, continuing with user-level cleanup"
+                fi
             fi
             unset typed_password password_remainder
             break
@@ -642,9 +724,12 @@ prompt_for_system_clean() {
             echo -e "${YELLOW}${ICON_WARNING}${NC} Press Enter to continue, or Space to skip"
         fi
     done
+    mole_report_program_status working
 }
 
 CLEANUP_DONE=false
+# Set once a cleanup or preview starts. Escape cancels with a zero exit code.
+CLEAN_STATUS_ON_SUCCESS=""
 # shellcheck disable=SC2329
 cleanup() {
     local signal="${1:-EXIT}"
@@ -674,6 +759,20 @@ cleanup() {
     stop_sudo_session
 
     show_cursor
+
+    # Close any open clean session started before an early exit, prompt cancel,
+    # or signal trap. Normal runs already called log_operation_session_end and
+    # cleared _MOLE_OPLOG_RUN_COMMAND.
+    if [[ "${_MOLE_OPLOG_RUN_COMMAND:-}" == "clean" ]]; then
+        log_operation_session_end "clean" "${files_cleaned:-0}" "${total_size_cleaned:-0}"
+    fi
+
+    [[ -n "$CLEAN_STATUS_ON_SUCCESS" ]] || return 0
+    case "$exit_code" in
+        0) mole_report_program_status "$CLEAN_STATUS_ON_SUCCESS" ;;
+        130 | 143) mole_report_program_status idle ;; # SIGINT or SIGTERM, including from a cleanup step.
+        *) mole_report_program_status error ;;
+    esac
 }
 
 trap 'cleanup EXIT $?' EXIT
@@ -879,6 +978,53 @@ classify_cleanup_risk() {
 
     # DEFAULT: MEDIUM
     echo "MEDIUM|User data files"
+}
+
+# Spinner label for one safe_clean item, written to _MOLE_SAFE_CLEAN_LABEL
+# rather than printed, so a short name forks nothing. The name comes from disk
+# and the spinner strips only CR and LF, so a name holding other control bytes
+# goes through mole_terminal_safe_text first. No trailing "...": the spinner
+# already shows work in progress, and an ellipsis after a name reads as a cut
+# name. A name too long for the line loses its middle, never the section and
+# position, which the spinner's own end cut would keep instead of the name's
+# distinguishing tail. _MOLE_SAFE_CLEAN_COLS is read once per safe_clean call.
+_safe_clean_spinner_label() {
+    local description="$1"
+    local index="$2"
+    local total="$3"
+    local path="$4"
+    local item_name="${path%/}"
+    item_name="${item_name##*/}"
+    printf -v _MOLE_SAFE_CLEAN_LABEL 'Cleaning %s %d/%d' "$description" "$index" "$total"
+    [[ -n "$item_name" ]] || return 0
+    if [[ "$item_name" == *[[:cntrl:]]* ]]; then
+        item_name=$(mole_terminal_safe_text "$item_name")
+    fi
+    # format_spinner_message keeps cols - 8.
+    local cols="${_MOLE_SAFE_CLEAN_COLS:-80}"
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+    local available=$((cols - 8))
+    local room=$((available - ${#_MOLE_SAFE_CLEAN_LABEL} - 4))
+    if ((room < 8)); then
+        return 0
+    fi
+    if [[ "$item_name" == *[![:ascii:]]* || ${#item_name} -gt $room ]]; then
+        local shortened visible_width
+        shortened=$(truncate_middle_by_display_width "$item_name" "$room")
+        # The middle truncator counts every non-ASCII character as two, so
+        # its cut is never wider than get_display_width measures; the loop
+        # stays as a guard. A literal ellipsis can make the first cut match
+        # the input, so check labels with an ellipsis in either case.
+        while [[ "$item_name" == *[![:ascii:]]* && "$shortened" == *"…"* ]]; do
+            visible_width=$(get_display_width "$_MOLE_SAFE_CLEAN_LABEL · $shortened")
+            ((visible_width > available)) || break
+            room=$((room - (visible_width - available)))
+            ((room >= 8)) || return 0
+            shortened=$(truncate_middle_by_display_width "$item_name" "$room")
+        done
+        item_name="$shortened"
+    fi
+    _MOLE_SAFE_CLEAN_LABEL+=" · $item_name"
 }
 
 # Internal implementation shared by the normal and process-guarded cleanup
@@ -1238,10 +1384,11 @@ _safe_clean_impl() {
         debug_timer_start _perf_del_start
 
         # Read results back in original order.
-        # Start spinner for cleaning phase
+        local cleaning_progress_last=-1
+        local show_cleaning_spinner=false
         if [[ "$DRY_RUN" != "true" && ${#existing_paths[@]} -gt 0 && -t 1 ]]; then
-            start_section_spinner "Cleaning..."
-            cleaning_spinner_started=true
+            show_cleaning_spinner=true
+            _MOLE_SAFE_CLEAN_COLS="${COLUMNS:-$(tput cols 2> /dev/null || echo 80)}"
         elif [[ -n "$delete_guard" && -t 1 ]]; then
             # The preview still asks the owner guard about every item, about
             # 70ms each, which left VS Code logs silent for 0.7s.
@@ -1260,6 +1407,20 @@ _safe_clean_impl() {
                     local removed=0
                     local action_rc=0
                     if [[ "$DRY_RUN" != "true" ]]; then
+                        # One 21GB cache took 15s of a 50s "Cleaning..." with
+                        # nothing else on screen. Name each item of 1MB or more
+                        # (or whose size could not be measured, e.g. sizing timed
+                        # out), and tick smaller ones at most once a second,
+                        # since each update costs about 10ms.
+                        if [[ "$show_cleaning_spinner" == "true" ]] &&
+                            { [[ "$size" =~ ^[0-9]+$ && "$size" -ge 1024 ]] ||
+                                [[ "${size_unknown:-0}" != "0" ]] ||
+                                ((SECONDS - cleaning_progress_last >= 1)); }; then
+                            _safe_clean_spinner_label "$description" "$((idx + 1))" "${#existing_paths[@]}" "$path"
+                            start_section_spinner "$_MOLE_SAFE_CLEAN_LABEL"
+                            cleaning_spinner_started=true
+                            cleaning_progress_last=$SECONDS
+                        fi
                         if [[ -n "$delete_guard" ]]; then
                             _MOLE_SAFE_CLEAN_BOUND_PATH=""
                             _MOLE_SAFE_CLEAN_SKIP_PATH=""
@@ -1319,8 +1480,13 @@ _safe_clean_impl() {
                             fi
                         fi
                         action_rc=0
-                        record_dry_run_cleanup_target \
-                            "$path" "$size" 1 true || action_rc=$?
+                        # Same ownership refusal as safe_remove, the run's sink.
+                        if _mole_user_sink_refuses_on_ownership "$path"; then
+                            action_rc=1
+                        else
+                            record_dry_run_cleanup_target \
+                                "$path" "$size" 1 true || action_rc=$?
+                        fi
                         if mole_rc_timeout_or_signal "$action_rc"; then
                             cleanup_interrupt_rc=$action_rc
                             break
@@ -1353,16 +1519,23 @@ _safe_clean_impl() {
         local _perf_del_start
         debug_timer_start _perf_del_start
 
-        # Start spinner for cleaning phase (small batch)
+        # Show the active item for small batches too: a single multi-GB cache
+        # directory takes this branch and would otherwise sit on "Cleaning...".
+        local show_cleaning_spinner=false
         if [[ "$DRY_RUN" != "true" && ${#existing_paths[@]} -gt 0 && -t 1 ]]; then
-            start_section_spinner "Cleaning..."
-            cleaning_spinner_started=true
+            show_cleaning_spinner=true
+            _MOLE_SAFE_CLEAN_COLS="${COLUMNS:-$(tput cols 2> /dev/null || echo 80)}"
         fi
         local idx=0
         if [[ ${#existing_paths[@]} -gt 0 ]]; then
             for path in "${existing_paths[@]}"; do
                 if _mole_clean_section_budget_spent; then
                     break
+                fi
+                if [[ "$show_cleaning_spinner" == "true" ]]; then
+                    _safe_clean_spinner_label "$description" "$((idx + 1))" "${#existing_paths[@]}" "$path"
+                    start_section_spinner "$_MOLE_SAFE_CLEAN_LABEL"
+                    cleaning_spinner_started=true
                 fi
                 local size_kb=0
                 local size_rc=0
@@ -1440,8 +1613,16 @@ _safe_clean_impl() {
                         fi
                     fi
                     action_rc=0
-                    record_dry_run_cleanup_target \
-                        "$path" "$size_kb" 1 true || action_rc=$?
+                    # This preview's run removes through safe_remove, which
+                    # refuses an item another user owns that this user cannot
+                    # unlink, so the preview leaves it out too. Sudo sinks
+                    # record through the same function and keep their rows.
+                    if _mole_user_sink_refuses_on_ownership "$path"; then
+                        action_rc=1
+                    else
+                        record_dry_run_cleanup_target \
+                            "$path" "$size_kb" 1 true || action_rc=$?
+                    fi
                     if mole_rc_timeout_or_signal "$action_rc"; then
                         cleanup_interrupt_rc=$action_rc
                         break
@@ -1603,7 +1784,7 @@ refuse_cleanup_without_write_access() {
     done
     [[ -n "$refused_target" ]] || return 0
 
-    printf 'glimwell clean cannot remove files from this shell: writing to %s was refused (%s).\n' "${refused_target/#$HOME/~}" "$refused_reason" >&2
+    printf 'glimwell clean cannot remove files from this shell: writing to %s was refused (%s).\n' "$(mole_tilde_path "$refused_target")" "$refused_reason" >&2
     printf 'Nothing was removed.' >&2
     [[ "$refused_reason" == "Read-only file system" ]] || printf ' If this shell runs in a sandbox, run glimwell clean in your own terminal.' >&2
     printf '\n' >&2
@@ -2069,11 +2250,13 @@ perform_cleanup() {
     fi
 
     # Emit one "Free space" line, with the measured delta in parentheses when
-    # available. $1 is the initial free space in KB; $2 is the selected volume.
-    # Caller appends each printed line to summary_details.
+    # available. $1 is the initial free space in KB; $2 is the selected volume;
+    # $3, when set, is the system volume's free space already read after
+    # cleanup. Caller appends each printed line to summary_details.
     emit_free_space_summary() {
         local initial_kb="$1"
         local target="$2"
+        local final_kb="${3:-}"
         # A disconnected mount may leave a directory on the internal disk.
         # Refuse it (or a replacement volume) instead of reporting that disk.
         if [[ -n "$target" ]] && ! _mole_path_matches_identity \
@@ -2082,8 +2265,7 @@ perform_cleanup() {
             return 0
         fi
 
-        local final_kb
-        if ! final_kb=$(get_free_space_kb "$target" 2> /dev/null); then
+        if [[ -z "$final_kb" ]] && ! final_kb=$(get_free_space_kb "$target" 2> /dev/null); then
             final_kb=""
         fi
         if [[ -n "$target" ]] && ! _mole_path_matches_identity \
@@ -2096,6 +2278,15 @@ perform_cleanup() {
         fi
         printf 'Free space: %s%s\n' "$(format_free_space_kb "$final_kb")" "$delta_note"
     }
+
+    # One df row after a real cleanup feeds the Free space line and the
+    # critical-disk hint below the box, so the hint's percentage matches the
+    # free space shown. A dry run reads its Free space line as before.
+    local final_disk_total_kb="" final_disk_free_kb="" final_disk_kb=""
+    if [[ "$DRY_RUN" != "true" && -z "$free_space_target" ]] &&
+        final_disk_kb=$(_clean_system_disk_kb); then
+        read -r final_disk_total_kb final_disk_free_kb <<< "$final_disk_kb"
+    fi
 
     if [[ $total_size_cleaned -gt 0 || $files_cleaned -gt 0 ||
         ("$DRY_RUN" == "true" && "$DRY_RUN_TOTAL_PARTIAL" == "true") ]]; then
@@ -2144,7 +2335,7 @@ perform_cleanup() {
             local free_space_line
             while IFS= read -r free_space_line; do
                 summary_details+=("$free_space_line")
-            done < <(emit_free_space_summary "$initial_free_space_kb" "$free_space_target")
+            done < <(emit_free_space_summary "$initial_free_space_kb" "$free_space_target" "$final_disk_free_kb")
         fi
     else
         if [[ $cleanup_cancel_rc -eq 0 ]]; then
@@ -2164,19 +2355,11 @@ perform_cleanup() {
         local free_space_line
         while IFS= read -r free_space_line; do
             summary_details+=("$free_space_line")
-        done < <(emit_free_space_summary "$initial_free_space_kb" "$free_space_target")
-    fi
-
-    # Caches of running apps are deferred silently: skipping them is Mole's
-    # ordinary behavior, not news, and for always-on tools (Codex, browsers)
-    # a summary line here appeared on every single run. Preview still lists
-    # what would be cleaned, and the ledger stays visible under --debug.
-    if [[ ${#DEFERRED_CLEANUP_FAMILIES[@]} -gt 0 ]]; then
-        debug_log "Deferred while active: $(format_deferred_cleanup_families)"
+        done < <(emit_free_space_summary "$initial_free_space_kb" "$free_space_target" "$final_disk_free_kb")
     fi
 
     if [[ "$DRY_RUN" == "true" &&
-        ($total_size_cleaned -gt 0 || "$DRY_RUN_TOTAL_PARTIAL" == "true" || $files_cleaned -gt 0) ]]; then
+        ($total_size_cleaned -gt 0 || "$DRY_RUN_TOTAL_PARTIAL" == "true" || $files_cleaned -gt 0 || "$EXPORT_LIST_FILE" == /dev/null) ]]; then
         if publish_clean_preview_file; then
             summary_details+=("Detailed file list: ${GRAY}$CLEAN_PREVIEW_FINAL_FILE${NC}")
         else
@@ -2184,6 +2367,16 @@ perform_cleanup() {
         fi
     elif [[ "$DRY_RUN" == "true" ]]; then
         publish_clean_preview_file || true
+    fi
+
+    if [[ ${#DEFERRED_CLEANUP_FAMILIES[@]} -gt 0 ]]; then
+        local deferred_families
+        deferred_families=$(format_deferred_cleanup_families)
+        debug_log "Deferred while active: $deferred_families"
+        # A family skipped during preview can become eligible before cleanup (#2039).
+        if [[ "$DRY_RUN" == "true" ]]; then
+            summary_details+=("Skipped in this preview · $deferred_families")
+        fi
     fi
 
     if [[ ${MOLE_CLEAN_SIZING_TIMEOUTS:-0} -gt 0 ]]; then
@@ -2251,6 +2444,12 @@ perform_cleanup() {
     log_operation_session_end "clean" "$files_cleaned" "$total_size_cleaned"
 
     print_summary_block "$summary_heading" "${summary_details[@]}"
+    # Below the box, which keeps its two lines. A cancelled run has not
+    # finished; a dry run (nothing freed yet) and an external volume (not the
+    # disk that fills up) have no system disk row read above.
+    if [[ $cleanup_cancel_rc -eq 0 ]]; then
+        show_critical_disk_analyze_hint "$final_disk_total_kb" "$final_disk_free_kb"
+    fi
     printf '\n'
 
     return "$cleanup_cancel_rc"
@@ -2374,6 +2573,8 @@ main() {
             exit 1
         fi
     fi
+    CLEAN_STATUS_ON_SUCCESS="done"
+    mole_report_program_status working
     if [[ "$CLEAN_JSON" == "true" ]]; then
         if [[ -n "$EXTERNAL_VOLUME_TARGET" ]]; then
             echo "glimwell clean --json does not support --external." >&2

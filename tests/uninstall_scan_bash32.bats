@@ -492,8 +492,9 @@ source "$SRC_PATH"
 # Seed the production cache schema after sourcing so the language signature
 # exactly matches the preference snapshot used by this scan.
 mkdir -p "$MOLE_UNINSTALL_META_CACHE_DIR"
-printf '%s|%s|4|0|0|com.test.TestApp|TestApp|%s\n' \
-	"$APPS_ROOT/TestApp.app" "$APP_MTIME" "$MOLE_UNINSTALL_LANGUAGE_SIGNATURE" \
+now=$(date +%s)
+printf '%s|%s|4|%s|%s|com.test.TestApp|TestApp|%s\n' \
+	"$APPS_ROOT/TestApp.app" "$APP_MTIME" "$now" "$now" "$MOLE_UNINSTALL_LANGUAGE_SIGNATURE" \
 	> "$MOLE_UNINSTALL_META_CACHE_FILE"
 
 # Skip the real pkgutil receipt scan: it walks every package on the host and
@@ -514,8 +515,14 @@ uninstall_resolve_display_name() {
 	printf 'TestApp\n'
 }
 
+# A fully warm row must not start a writer that can outlive this test's HOME.
+start_uninstall_metadata_refresh() {
+	[[ ! -s "$1" ]] || : > "$HOME/refresh-requested"
+}
+
 scan_applications > /dev/null
 [[ ! -e "$HOME/name-resolved" ]] || exit 2
+: > "$HOME/warm-scan-passed"
 EOF
 		: > "$done_marker"
 	) &
@@ -543,6 +550,8 @@ EOF
 		cat "$HOME/scan.err" >&2 2> /dev/null || true
 		false
 	}
+	[ -e "$HOME/warm-scan-passed" ] || return 1
+	[ ! -e "$HOME/refresh-requested" ] || return 1
 	# Use `run` + status check rather than bare `! grep`: bats SC2314 rejects
 	# a trailing `!` because earlier bats versions ignored it. `run` records
 	# the inverted status explicitly so the assertion is portable.
@@ -697,6 +706,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 mdls() {
     if [[ "${2:-}" == "kMDItemPhysicalSize" ]]; then
@@ -715,7 +726,7 @@ EOF
 	[[ "$output" == *"|4000" ]]
 }
 
-@test "uninstall metadata cache version invalidates logical-size snapshots" {
+@test "uninstall metadata cache version invalidates stale snapshots" {
 	src="$HOME/uninstall_source.sh"
 	sourceable_uninstall_sh "$src"
 
@@ -723,7 +734,7 @@ EOF
 		/bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
 source "$SRC_PATH"
-[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v5 ]]
+[[ "$MOLE_UNINSTALL_META_CACHE_FILE" == */uninstall_app_metadata_v6 ]]
 EOF
 
 	[ "$status" -eq 0 ]
@@ -748,6 +759,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 # Spotlight has not indexed the freshly installed app yet.
 mdls() { printf '(null)\n'; }
@@ -782,6 +795,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 mdls() { printf '(null)\n'; }
 du() { printf '2048\t/mocked\n'; }
@@ -823,6 +838,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -853,6 +870,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -884,6 +903,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT" "$BACKUP_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -917,6 +938,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -948,6 +971,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -975,6 +1000,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$BACKUP_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -1046,6 +1073,8 @@ set -euo pipefail
 # shellcheck source=/dev/null
 source "$SRC_PATH"
 
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
 uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
 
 apps_file=$(scan_applications)
@@ -1392,6 +1421,111 @@ EOF
 	[[ "$output" == *"BACK=[$HOME/usr-local/Away.app]"* ]] || return 1
 }
 
+@test "receipt scans in one shell each report every app, and a timed-out scan does not hide one from the cache" {
+	# The sibling guard runs the scan in the current shell, several times per
+	# uninstall. Apps one call saw must not read as duplicates in the next.
+	local mock_bin="$HOME/mock-pkgutil-repeat"
+	local timeout_flag="$HOME/time-out-second"
+	mkdir -p "$mock_bin" "$HOME/usr-local/Shared.app/Contents" "$HOME/usr-local/Other.app/Contents"
+	cat > "$mock_bin/pkgutil" << MOCK
+#!/bin/bash
+case "\$1" in
+    --pkgs) printf 'com.example.shared\ncom.example.other\n' ;;
+    --files)
+        case "\$2" in
+            com.example.shared) printf '%s\n' "${HOME#/}/usr-local/Shared.app/Contents/Info.plist" ;;
+            com.example.other)
+                [[ -e "$timeout_flag" ]] && exit 124
+                printf '%s\n' "${HOME#/}/usr-local/Other.app/Contents/Info.plist"
+                ;;
+        esac
+        ;;
+esac
+MOCK
+	chmod +x "$mock_bin/pkgutil"
+
+	sed -e "s|/usr/local/|$HOME/usr-local/|g" \
+		-e 's|MOLE_PKG_RECEIPTS_LOADED|MOLE_PKG_RECEIPTS_TEST_LOADED|g' \
+		"$PROJECT_ROOT/lib/core/pkg_receipts.sh" > "$HOME/pkg_receipts_repeat_test.sh"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" TIMEOUT_FLAG="$timeout_flag" \
+		PATH="$mock_bin:/usr/bin:/bin" \
+		MOLE_PKG_RECEIPT_CACHE_FILE="$HOME/receipt-cache" \
+		/bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$HOME/pkg_receipts_repeat_test.sh"
+# Same shell, no cache: both calls must list both apps.
+MOLE_PKG_RECEIPT_CACHE_DISABLE=1 pkg_receipt_nonstandard_app_paths --require-complete > "$HOME/first.out"
+MOLE_PKG_RECEIPT_CACHE_DISABLE=1 pkg_receipt_nonstandard_app_paths --require-complete > "$HOME/second.out"
+# A call that sees Shared.app and then times out, then a complete call that
+# writes the cache.
+touch "$TIMEOUT_FLAG"
+rc=0
+pkg_receipt_nonstandard_app_paths --require-complete > "$HOME/timed-out.out" || rc=$?
+rm -f "$TIMEOUT_FLAG"
+pkg_receipt_nonstandard_app_paths --require-complete > "$HOME/complete.out"
+printf 'FIRST=[%s]\nSECOND=[%s]\nTIMEOUT_RC=%s\nCOMPLETE=[%s]\nCACHE=[%s]\n' \
+    "$(tr '\n' ' ' < "$HOME/first.out")" \
+    "$(tr '\n' ' ' < "$HOME/second.out")" \
+    "$rc" \
+    "$(tr '\n' ' ' < "$HOME/complete.out")" \
+    "$(sed 1d "$HOME/receipt-cache" | tr '\n' ' ')"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	local both="$HOME/usr-local/Other.app $HOME/usr-local/Shared.app "
+	[[ "$output" == *"FIRST=[$both]"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"SECOND=[$both]"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"TIMEOUT_RC=124"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"COMPLETE=[$both]"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"CACHE=[$both]"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a fingerprinted receipt cache from the leaking build is not read" {
+	# A nightly whose seen-set leaked across calls could write
+	# pkg_receipt_apps_v1 with a valid fingerprint and missing apps.
+	local mock_bin="$HOME/mock-pkgutil-poisoned"
+	mkdir -p "$mock_bin" "$HOME/usr-local/Shared.app/Contents"
+	cat > "$mock_bin/pkgutil" << MOCK
+#!/bin/bash
+case "\$1" in
+    --pkgs) printf 'com.example.shared\n' ;;
+    --files) printf '%s\n' "${HOME#/}/usr-local/Shared.app/Contents/Info.plist" ;;
+esac
+MOCK
+	chmod +x "$mock_bin/pkgutil"
+
+	sed -e "s|/usr/local/|$HOME/usr-local/|g" \
+		-e 's|MOLE_PKG_RECEIPTS_LOADED|MOLE_PKG_RECEIPTS_TEST_LOADED|g' \
+		"$PROJECT_ROOT/lib/core/pkg_receipts.sh" > "$HOME/pkg_receipts_poisoned_test.sh"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		PATH="$mock_bin:/usr/bin:/bin" \
+		/bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$HOME/pkg_receipts_poisoned_test.sh"
+old="$HOME/.cache/mole/pkg_receipt_apps_v1"
+MOLE_PKG_RECEIPT_CACHE_FILE="$old" pkg_receipt_nonstandard_app_paths --require-complete > /dev/null
+# Keep only the valid fingerprint header, as the leaking build wrote it.
+header=$(head -n 1 "$old")
+[[ "$header" == "#receipts:"* ]] || exit 1
+printf '%s\n' "$header" > "$old"
+answer=$(pkg_receipt_nonstandard_app_paths --require-complete)
+printf 'ANSWER=[%s]\n' "$answer"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"ANSWER=[$HOME/usr-local/Shared.app]"* ]]
+}
+
 # PlayCover (#1715): flat iOS bundle named <bundle-id>.app in PlayCover's
 # container, plus a launcher alias whose entries all link back into it.
 create_playcover_fixture() {
@@ -1450,4 +1584,494 @@ EOF
 	[[ "$output" == *"ALIAS=skipped"* ]] || return 1
 	[[ "$output" == *"FOREIGN=listed"* ]] || return 1
 	[[ "$output" == *"FLAT=unknown"* ]]
+}
+
+@test "receipt discovery skips non-app packages and preserves outermost .app paths" {
+	local mock_bin="$HOME/mock-pkgutil-awk"
+	mkdir -p "$mock_bin" \
+		"$HOME/usr-local/Vendor.appstore/Real.app/Contents/Inner.app"
+	cat > "$mock_bin/pkgutil" << MOCK
+#!/bin/bash
+case "\$1" in
+    --pkgs) printf 'com.example.sdk\ncom.example.mixed\n' ;;
+    --files)
+        case "\$2" in
+            com.example.sdk)
+                printf 'usr/local/include/foo.h\nusr/local/lib/libfoo.a\n'
+                ;;
+            com.example.mixed)
+                printf '%s\n' \
+                    '${HOME#/}/usr-local/Vendor.appstore/Real.app/Contents/Inner.app/MacOS/X' \
+                    '${HOME#/}/usr-local/Vendor.appstore/Real.app/Contents/Info.plist' \
+                    '${HOME#/}/usr-local/Vendor.appstore/script.applescript'
+                ;;
+        esac
+        ;;
+esac
+MOCK
+	chmod +x "$mock_bin/pkgutil"
+
+	sed -e "s|/usr/local/|$HOME/usr-local/|g" \
+		-e 's|MOLE_PKG_RECEIPTS_LOADED|MOLE_PKG_RECEIPTS_AWK_TEST_LOADED|g' \
+		"$PROJECT_ROOT/lib/core/pkg_receipts.sh" > "$HOME/pkg_receipts_awk_test.sh"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		PATH="$mock_bin:/usr/bin:/bin" \
+		MOLE_PKG_RECEIPT_CACHE_DISABLE=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$HOME/pkg_receipts_awk_test.sh"
+
+pkg_receipt_nonstandard_app_paths --require-complete
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[ "$output" = "$HOME/usr-local/Vendor.appstore/Real.app" ]
+}
+
+@test "live sibling scan batches valid plutil lookups and falls back on missing or corrupt plists" {
+	local apps="$HOME/SiblingApps"
+	mkdir -p "$apps/Selected.app/Contents" \
+		"$apps/Sibling.app/Contents"
+	local n
+	for n in 1 2 3 4 5 6 7 8 9 10; do
+		mkdir -p "$apps/Valid${n}.app/Contents"
+		cat > "$apps/Valid${n}.app/Contents/Info.plist" << PLIST
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.v${n}</string></dict></plist>
+PLIST
+	done
+	cat > "$apps/Selected.app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.target</string></dict></plist>
+PLIST
+	cat > "$apps/Sibling.app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.target</string></dict></plist>
+PLIST
+
+	mkdir -p "$HOME/bin"
+	cat > "$HOME/bin/plutil" << 'SH'
+#!/bin/bash
+printf 'plutil %s\n' "$*" >> "$HOME/plutil-batch.log"
+exec /usr/bin/plutil "$@"
+SH
+	chmod +x "$HOME/bin/plutil"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS="$apps" PATH="$HOME/bin:$PATH" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+_MOLE_UNINSTALL_LIVE_APP_ROOTS=("$APPS")
+_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT="$HOME/empty-volumes"
+mkdir -p "$_MOLE_UNINSTALL_LIVE_VOLUMES_ROOT"
+pkg_receipt_nonstandard_app_paths() { return 0; }
+
+uninstall_live_bundle_has_other_install "com.example.target" "$APPS/Selected.app"
+printf 'VALID_CALLS=%s\n' "$(wc -l < "$HOME/plutil-batch.log" | tr -d ' ')"
+printf 'SIBLINGS=%s\n' "${_MOLE_UNINSTALL_LIVE_SIBLING_PATHS[*]}"
+
+: > "$HOME/plutil-batch.log"
+mkdir -p "$APPS/NoId.app/Contents"
+cat > "$APPS/NoId.app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleName</key><string>NoId</string></dict></plist>
+PLIST
+uninstall_live_bundle_has_other_install "com.example.target" "$APPS/Selected.app"
+printf 'MIXED_CALLS=%s\n' "$(wc -l < "$HOME/plutil-batch.log" | tr -d ' ')"
+
+printf 'broken plist' > "$APPS/Sibling.app/Contents/Info.plist"
+rc=0
+uninstall_live_bundle_has_other_install "com.example.target" "$APPS/Selected.app" || rc=$?
+printf 'CORRUPT_RC=%s\n' "$rc"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"VALID_CALLS=1"* ]] || return 1
+	[[ "$output" == *"SIBLINGS=$apps/Sibling.app"* ]] || return 1
+	local mixed_calls
+	mixed_calls=$(printf '%s\n' "$output" | awk -F= '/^MIXED_CALLS=/{print $2}')
+	[ "$mixed_calls" -le 10 ] || return 1
+	[[ "$output" == *"CORRUPT_RC=2"* ]]
+}
+
+@test "plutil batch chunk that times out is bisected instead of marking every bundle unknown" {
+	local apps="$HOME/TimeoutApps"
+	mkdir -p "$apps"
+	local n
+	for n in 1 2 3 4; do
+		mkdir -p "$apps/App${n}.app/Contents"
+		cat > "$apps/App${n}.app/Contents/Info.plist" << PLIST
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.t${n}</string></dict></plist>
+PLIST
+	done
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS="$apps" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/core/bundle_resolver.sh"
+
+run_with_timeout() {
+    shift
+    local plist_count=0 a
+    for a in "$@"; do
+        [[ "$a" == *.plist ]] && plist_count=$((plist_count + 1))
+    done
+    if ((plist_count > 1)); then
+        return 124
+    fi
+    "$@"
+}
+
+out=$(mktemp)
+_mole_plutil_batch_extract_cfbundle_ids "$out" "" \
+    "$APPS/App1.app/Contents/Info.plist" \
+    "$APPS/App2.app/Contents/Info.plist" \
+    "$APPS/App3.app/Contents/Info.plist" \
+    "$APPS/App4.app/Contents/Info.plist"
+ids=$(cat "$out")
+rm -f "$out"
+line_count=$(printf '%s\n' "$ids" | grep -c . || true)
+[[ "$line_count" -eq 4 ]] || { echo "got $line_count rows: $ids"; exit 1; }
+printf '%s\n' "$ids" | grep -qx 'com.example.t1'
+printf '%s\n' "$ids" | grep -qx 'com.example.t2'
+printf '%s\n' "$ids" | grep -qx 'com.example.t3'
+printf '%s\n' "$ids" | grep -qx 'com.example.t4'
+INNER
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "warm sibling scan reuses prefetched plist bundle ids" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'INNER'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/bin/uninstall.sh"
+
+mkdir -p "$HOME/bin" "$HOME/Prefetch.app/Contents"
+cat > "$HOME/Prefetch.app/Contents/Info.plist" << 'PLIST'
+<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.prefetch</string></dict></plist>
+PLIST
+cat > "$HOME/bin/plutil" << 'SH'
+#!/bin/bash
+printf 'plutil %s\n' "$*" >> "$HOME/plutil-prefetch.log"
+exec /usr/bin/plutil "$@"
+SH
+chmod +x "$HOME/bin/plutil"
+export PATH="$HOME/bin:$PATH"
+: > "$HOME/plutil-prefetch.log"
+
+plist="$HOME/Prefetch.app/Contents/Info.plist"
+got=$(
+    _MOLE_PREFETCHED_PLIST_BUNDLE_PATH="$plist" \
+        _MOLE_PREFETCHED_PLIST_BUNDLE_ID="com.example.prefetched" \
+        uninstall_resolve_bundle_id "$HOME/Prefetch.app"
+)
+[[ "$got" == "com.example.prefetched" ]] || { echo "got=$got"; exit 1; }
+[[ ! -s "$HOME/plutil-prefetch.log" ]] || {
+    echo "plutil was called:"; cat "$HOME/plutil-prefetch.log"; exit 1
+}
+
+got2=$(uninstall_resolve_bundle_id "$HOME/Prefetch.app")
+[[ "$got2" == "com.example.prefetch" ]] || { echo "got2=$got2"; exit 1; }
+[[ -s "$HOME/plutil-prefetch.log" ]] || { echo "expected real plutil call"; exit 1; }
+INNER
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "a symlink to an app already in a scanned root is not listed again" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SRC_PATH="$src" \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+apps="$HOME/Applications"
+mkdir -p "$apps/Real.app/Contents" "$HOME/external/Outside.app/Contents"
+ln -s "$apps/Real.app" "$apps/Absolute Link.app"
+( cd "$apps" && ln -s "Real.app" "Relative Link.app" )
+ln -s "$HOME/external/Outside.app" "$apps/Outside Link.app"
+ln -s "$apps/Missing.app" "$apps/Dangling.app"
+uninstall_should_skip_app_path "$apps/Real.app" || echo "REAL=listed"
+uninstall_should_skip_app_path "$apps/Absolute Link.app" && echo "ABS=skipped"
+uninstall_should_skip_app_path "$apps/Relative Link.app" && echo "REL=skipped"
+uninstall_should_skip_app_path "$apps/Outside Link.app" || echo "OUTSIDE=listed"
+uninstall_should_skip_app_path "$apps/Dangling.app" && echo "DANGLING=skipped"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"REAL=listed"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"ABS=skipped"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"REL=skipped"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"OUTSIDE=listed"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"DANGLING=skipped"* ]] || { echo "$output"; return 1; }
+}
+
+@test "scan_applications batches cold mdls physical size probes into one call per chunk" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	create_test_app_bundle "$apps_root/AppOne.app" "com.example.AppOne" "AppOne"
+	create_test_app_bundle "$apps_root/AppTwo.app" "com.example.AppTwo" "AppTwo"
+	create_test_app_bundle "$apps_root/AppThree.app" "com.example.AppThree" "AppThree"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		MOLE_TEST_NO_AUTH=1 APPS_ROOT="$apps_root" SRC_PATH="$src" \
+		MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+		MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 \
+		MOLE_UNINSTALL_INLINE_DU_SIZE_TIMEOUT_SEC=0 \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
+: > "$HOME/mdls-calls.log"
+mdls() {
+    if [[ "${2:-}" == "kMDItemPhysicalSize" ]]; then
+        printf '%s\n' "$*" >> "$HOME/mdls-calls.log"
+        # Collect path args after -raw / -nullMarker <val>
+        local -a paths=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -name|-nullMarker) shift 2 ;;
+                -raw) shift ;;
+                *) paths+=("$1"); shift ;;
+            esac
+        done
+        local idx=0 out="" val=""
+        for p in "${paths[@]}"; do
+            case "$p" in
+                */AppOne.app) val="1024000" ;;
+                */AppTwo.app) val="(null)" ;;
+                */AppThree.app) val="3072000" ;;
+                *) val="(null)" ;;
+            esac
+            [[ $idx -gt 0 ]] && printf '\0'
+            printf '%s' "$val"
+            idx=$((idx + 1))
+        done
+        return 0
+    fi
+    printf '(null)\n'
+}
+du() { printf '512\t/mocked\n'; }
+
+apps_file=$(scan_applications)
+cat "$apps_file"
+echo "MDLS_CALLS=$(wc -l < "$HOME/mdls-calls.log" | tr -d ' ')"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"MDLS_CALLS=1"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/AppOne.app|AppOne|com.example.AppOne|"*"|1000"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/AppTwo.app|AppTwo|com.example.AppTwo|"*"|512"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/AppThree.app|AppThree|com.example.AppThree|"*"|3000"* ]] || { echo "$output"; return 1; }
+}
+
+@test "scan_applications falls back per app when batched mdls fails or returns misaligned records" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	create_test_app_bundle "$apps_root/FallA.app" "com.example.FallA" "FallA"
+	create_test_app_bundle "$apps_root/FallB.app" "com.example.FallB" "FallB"
+
+	for mode in fail misalign; do
+		run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+			MOLE_TEST_NO_AUTH=1 APPS_ROOT="$apps_root" SRC_PATH="$src" MODE="$mode" \
+			MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+			MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 \
+			/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
+mdls() {
+    if [[ "${2:-}" == "kMDItemPhysicalSize" ]]; then
+        if [[ "$*" == *"-nullMarker"* ]]; then
+            if [[ "$MODE" == "fail" ]]; then
+                return 1
+            fi
+            printf '1024000'
+            return 0
+        fi
+        printf '2048000\n'
+        return 0
+    fi
+    printf '(null)\n'
+}
+
+apps_file=$(scan_applications)
+cat "$apps_file"
+EOF
+		[ "$status" -eq 0 ] || { echo "$mode: $output"; return 1; }
+		[[ "$output" == *"|$apps_root/FallA.app|FallA|com.example.FallA|"*"|2000"* ]] || { echo "$mode: $output"; return 1; }
+		[[ "$output" == *"|$apps_root/FallB.app|FallB|com.example.FallB|"*"|2000"* ]] || { echo "$mode: $output"; return 1; }
+	done
+}
+
+@test "scan_applications propagates signal status from batched mdls" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	create_test_app_bundle "$apps_root/SigA.app" "com.example.SigA" "SigA"
+	create_test_app_bundle "$apps_root/SigB.app" "com.example.SigB" "SigB"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		MOLE_TEST_NO_AUTH=1 APPS_ROOT="$apps_root" SRC_PATH="$src" \
+		MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+		MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
+mdls() {
+    if [[ "${2:-}" == "kMDItemPhysicalSize" && "$*" == *"-nullMarker"* ]]; then
+        return 130
+    fi
+    printf 'SHOULD_NOT_FALLBACK\n' > "$HOME/fallback-ran"
+    return 0
+}
+
+app_data_tuples=(
+    "$APPS_ROOT/SigA.app|SigA|1|com.example.SigA|SigA"
+    "$APPS_ROOT/SigB.app|SigB|1|com.example.SigB|SigB"
+)
+scan_raw_file="$HOME/scan_raw"
+: > "$scan_raw_file"
+update_scan_status() { :; }
+rc=0
+_scan_resolve_uncached || rc=$?
+echo "RC=$rc"
+[[ ! -e "$HOME/fallback-ran" ]] && echo "NO_FALLBACK"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"RC=130"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"NO_FALLBACK"* ]] || { echo "$output"; return 1; }
+}
+
+@test "uninstall_quick_app_size_kb honors prefetched size only for the matching path" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	create_test_app_bundle "$apps_root/Match.app" "com.example.Match" "Match"
+	create_test_app_bundle "$apps_root/Other.app" "com.example.Other" "Other"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		MOLE_TEST_NO_AUTH=1 APPS_ROOT="$apps_root" SRC_PATH="$src" \
+		MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 \
+		/bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$SRC_PATH"
+
+mdls() { printf '4096000\n'; }
+
+got_match=$(_MOLE_PREFETCHED_APP_SIZE_PATH="$APPS_ROOT/Match.app" _MOLE_PREFETCHED_APP_SIZE_KB="777" uninstall_quick_app_size_kb "$APPS_ROOT/Match.app")
+got_other=$(_MOLE_PREFETCHED_APP_SIZE_PATH="$APPS_ROOT/Match.app" _MOLE_PREFETCHED_APP_SIZE_KB="777" uninstall_quick_app_size_kb "$APPS_ROOT/Other.app")
+echo "MATCH=$got_match OTHER=$got_other"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"MATCH=777 OTHER=4000"* ]] || { echo "$output"; return 1; }
+}
+
+@test "uninstall_resolve_display_name skips Info.plist plutil calls when localized name wins" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	app_path="$apps_root/LocApp.app"
+	create_test_app_bundle "$app_path" "com.example.LocApp" "UnlocalizedName"
+	mkdir -p "$app_path/Contents/Resources/en.lproj"
+	cat > "$app_path/Contents/Resources/en.lproj/InfoPlist.strings" << 'STR'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>Localized Display</string>
+</dict></plist>
+STR
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS_ROOT="$apps_root" SRC_PATH="$src" \
+		MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME/bin"
+: > "$HOME/plutil.log"
+cat > "$HOME/bin/plutil" << 'SH'
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/plutil.log"
+exec /usr/bin/plutil "$@"
+SH
+chmod +x "$HOME/bin/plutil"
+export PATH="$HOME/bin:$PATH"
+defaults() { printf '(\n    "en-US"\n)\n'; }
+
+source "$SRC_PATH"
+got=$(uninstall_resolve_display_name "$APPS_ROOT/LocApp.app" "LocApp")
+echo "GOT=$got"
+if grep -Fq "Contents/Info.plist" "$HOME/plutil.log" | grep -qE "CFBundleDisplayName|CFBundleName" 2>/dev/null; then
+    :
+fi
+if grep -E "CFBundle(Display)?Name.*Contents/Info\.plist" "$HOME/plutil.log"; then
+    echo "UNEXPECTED_PLIST_PLUTIL"
+    exit 1
+fi
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"GOT=Localized Display"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"UNEXPECTED_PLIST_PLUTIL"* ]] || { echo "$output"; return 1; }
+}
+
+@test "scan_applications batches CFBundleIdentifier plutil probes for cold apps" {
+	src="$HOME/uninstall_source.sh"
+	sourceable_uninstall_sh "$src"
+
+	apps_root="$HOME/Applications"
+	create_test_app_bundle "$apps_root/ColdA.app" "com.example.ColdA" "ColdA"
+	create_test_app_bundle "$apps_root/ColdB.app" "com.example.ColdB" "ColdB"
+	create_test_app_bundle "$apps_root/ColdC.app" "com.example.ColdC" "ColdC"
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" APPS_ROOT="$apps_root" SRC_PATH="$src" \
+		MOLE_TEST_NO_AUTH=1 \
+		MOLE_UNINSTALL_INLINE_MDLS_DISPLAY_TIMEOUT_SEC=0 \
+		MOLE_UNINSTALL_INLINE_MDLS_SIZE_TIMEOUT_SEC=0 \
+		/bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mkdir -p "$HOME/bin"
+: > "$HOME/plutil-id.log"
+cat > "$HOME/bin/plutil" << 'SH'
+#!/bin/bash
+if [[ "${1:-}" == "-extract" && "${2:-}" == "CFBundleIdentifier" ]]; then
+    printf '%s\n' "$*" >> "$HOME/plutil-id.log"
+fi
+exec /usr/bin/plutil "$@"
+SH
+chmod +x "$HOME/bin/plutil"
+export PATH="$HOME/bin:$PATH"
+
+source "$SRC_PATH"
+pkg_receipt_nonstandard_app_paths() { return 0; }
+start_uninstall_metadata_refresh() { :; }
+uninstall_print_app_search_dirs() { printf '%s\n' "$APPS_ROOT"; }
+mdls() { printf '(null)\n'; }
+
+apps_file=$(scan_applications)
+cat "$apps_file"
+echo "SINGLE_ID_CALLS=$(wc -l < "$HOME/plutil-id.log" | tr -d ' ')"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"SINGLE_ID_CALLS=1"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/ColdA.app|ColdA|com.example.ColdA|"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/ColdB.app|ColdB|com.example.ColdB|"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"|$apps_root/ColdC.app|ColdC|com.example.ColdC|"* ]] || { echo "$output"; return 1; }
 }

@@ -6,9 +6,19 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestParsePMSetSeparateEstimates(t *testing.T) {
+	got := parsePMSet(`-InternalBattery-0 (id=1) 65%; discharging; 2:15 remaining present: true
+ -UPS-0 (id=2) 100%; charged; present: true`, "", 0, 0)
+	if len(got) != 2 || got[0].TimeLeft != "2:15" || got[1].TimeLeft != "" {
+		t.Fatalf("expected an estimate only for the first source: %+v", got)
+	}
+}
 
 func TestParseSystemPowerJSON(t *testing.T) {
 	raw := `{
@@ -235,6 +245,51 @@ func TestParseAppleSmartBatteryThermalDerivesBatteryWattsFromVoltageAndAmperage(
 	}
 }
 
+// Mac Studio (Mac17,15, macOS 27.2.1) has no battery and its telemetry reports
+// SystemPowerIn = 0 while the DC input voltage and current are live.
+func TestParseAppleSmartBatteryThermalDerivesSystemPowerFromInputWhenSystemPowerInIsZero(t *testing.T) {
+	out := `
+      "BatteryInstalled" = No
+      "AdapterDetails" = {"FamilyCode"=0}
+      "PowerTelemetryData" = {"SystemPowerInAccumulatorCount"=0,"SystemLoad"=0,"SystemCurrentIn"=1468,"SystemVoltageIn"=12050,"SystemPowerIn"=0,"BatteryPower"=0}
+      "Voltage" = 0
+      "Amperage" = 0
+`
+
+	thermal := parseAppleSmartBatteryThermal(out)
+
+	if math.Abs(thermal.SystemPower-17.6894) > 0.001 {
+		t.Fatalf("expected system power 17.689W from 12050mV x 1468mA, got %v", thermal.SystemPower)
+	}
+	if thermal.BatteryPower != 0 {
+		t.Fatalf("expected no battery power without a battery, got %v", thermal.BatteryPower)
+	}
+}
+
+func TestParseAppleSmartBatteryThermalPrefersReportedSystemPowerIn(t *testing.T) {
+	out := `
+      "PowerTelemetryData" = {"SystemCurrentIn"=1000,"SystemVoltageIn"=20000,"SystemPowerIn"=19967}
+`
+
+	thermal := parseAppleSmartBatteryThermal(out)
+
+	if math.Abs(thermal.SystemPower-19.967) > 0.001 {
+		t.Fatalf("expected reported system power 19.967W, got %v", thermal.SystemPower)
+	}
+}
+
+func TestParseAppleSmartBatteryThermalLeavesSystemPowerUnsetWithoutInputCurrent(t *testing.T) {
+	out := `
+      "PowerTelemetryData" = {"SystemCurrentIn"=0,"SystemVoltageIn"=12050,"SystemPowerIn"=0}
+`
+
+	thermal := parseAppleSmartBatteryThermal(out)
+
+	if thermal.SystemPower != 0 {
+		t.Fatalf("expected system power to stay unset, got %v", thermal.SystemPower)
+	}
+}
+
 func TestParseAppleSmartBatteryThermalIgnoresRawAdapterWatts(t *testing.T) {
 	out := `
   | |   "AppleRawAdapterDetails" = {"Watts" = 140}
@@ -350,5 +405,156 @@ func TestCollectThermalSkipsBatteryPackWhenTopLevelHasTemperature(t *testing.T) 
 	}
 	if math.Abs(thermal.BatteryTemp-30.55) > 0.001 {
 		t.Fatalf("expected the top-level 30.55, got %v", thermal.BatteryTemp)
+	}
+}
+
+func TestSharedSmartBatteryReaderRunsIoregOnce(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin only")
+	}
+	origRunCmd, origCommandExists := runCmd, commandExists
+	t.Cleanup(func() {
+		runCmd, commandExists = origRunCmd, origCommandExists
+	})
+	commandExists = func(name string) bool {
+		return name == "pmset" || name == "ioreg"
+	}
+	var ioregCalls atomic.Int64
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		if name == "ioreg" && len(args) >= 2 && args[0] == "-rn" && args[1] == "AppleSmartBattery" {
+			ioregCalls.Add(1)
+			return "  | |   \"Temperature\" = 3055\n  | |   \"CycleCount\" = 12\n  | |   \"SystemPowerIn\" = 19967\n", nil
+		}
+		if name == "pmset" {
+			return "-InternalBattery-0 (id=1234567)\t85%; discharging; 4:30 remaining present: true\n", nil
+		}
+		return "", nil
+	}
+
+	sb := &smartBatteryReader{}
+	var wg sync.WaitGroup
+	var battErr error
+	wg.Go(func() {
+		_, battErr = collectBatteriesWith(sb)
+	})
+	wg.Go(func() {
+		_ = collectThermalWith(sb)
+	})
+	wg.Wait()
+	if battErr != nil {
+		t.Fatalf("collectBatteriesWith: %v", battErr)
+	}
+	if got := ioregCalls.Load(); got != 1 {
+		t.Fatalf("shared reader expected 1 ioreg call, got %d", got)
+	}
+
+	before := ioregCalls.Load()
+	_ = collectThermalWith(nil)
+	if got := ioregCalls.Load(); got != before+1 {
+		t.Fatalf("nil reader should call ioreg once more, before=%d after=%d", before, got)
+	}
+}
+
+func TestSystemPowerJSONReusedAcrossBatteryAndThermal(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin only")
+	}
+	origRunCmd, origCommandExists := runCmd, commandExists
+	powerCacheMu.Lock()
+	origPower, origPowerJSON := cachedPower, cachedPowerJSON
+	origPowerAt, origPowerJSONAt := lastPowerAt, lastPowerJSONAt
+	cachedPower, cachedPowerJSON = "", ""
+	lastPowerAt, lastPowerJSONAt = time.Time{}, time.Time{}
+	powerCacheMu.Unlock()
+	t.Cleanup(func() {
+		runCmd, commandExists = origRunCmd, origCommandExists
+		powerCacheMu.Lock()
+		cachedPower, cachedPowerJSON = origPower, origPowerJSON
+		lastPowerAt, lastPowerJSONAt = origPowerAt, origPowerJSONAt
+		powerCacheMu.Unlock()
+	})
+
+	commandExists = func(name string) bool { return name == "ioreg" }
+	var profilerCalls atomic.Int64
+	runCmd = func(_ context.Context, name string, args ...string) (string, error) {
+		if name == "system_profiler" {
+			profilerCalls.Add(1)
+			return `{"SPPowerDataType":[{"sppower_battery_health_info":{"sppower_battery_cycle_count":5,"sppower_battery_health":"Good","sppower_battery_health_maximum_capacity":"99%"}}]}`, nil
+		}
+		if name == "ioreg" {
+			return "  | |   \"Temperature\" = 3055\n", nil
+		}
+		return "", nil
+	}
+
+	sb := &smartBatteryReader{}
+	_, _, capPct := getCachedPowerData(sb)
+	if capPct != 99 {
+		t.Fatalf("capacity = %d, want 99", capPct)
+	}
+	_ = collectThermalWith(sb)
+	if got := profilerCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 system_profiler call across battery and thermal, got %d", got)
+	}
+}
+
+func TestParsePMSetAttached(t *testing.T) {
+	got := parsePMSet("-InternalBattery-0 (id=1) 80%; AC attached; not charging present: true", "", 0, 0)
+	if len(got) != 1 || got[0].Status != "AC attached" {
+		t.Fatalf("lost multi-word power state: %+v", got)
+	}
+}
+
+func TestParsePMSetInternalBatteryMetadataStaysOffUPS(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		internal int
+		ups      int
+	}{
+		{
+			name: "internal then ups",
+			raw: `-InternalBattery-0 (id=1) 65%; discharging; 2:15 remaining present: true
+ -UPS-0 (id=2) 100%; charged; present: true`,
+			internal: 0,
+			ups:      1,
+		},
+		{
+			name: "ups then internal",
+			raw: ` -UPS-0 (id=2) 100%; charged; present: true
+ -InternalBattery-0 (id=1) 65%; discharging; 2:15 remaining present: true`,
+			internal: 1,
+			ups:      0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parsePMSet(tc.raw, "Normal", 42, 96)
+			if len(got) != 2 {
+				t.Fatalf("expected 2 entries, got %+v", got)
+			}
+			if b := got[tc.internal]; b.Health != "Normal" || b.CycleCount != 42 || b.Capacity != 96 {
+				t.Fatalf("internal battery lost health metadata: %+v", b)
+			}
+			if u := got[tc.ups]; u.Health != "" || u.CycleCount != 0 || u.Capacity != 0 {
+				t.Fatalf("UPS inherited internal battery metadata: %+v", u)
+			}
+		})
+	}
+}
+
+func TestParsePMSetZeroChargeAndInvalidReadings(t *testing.T) {
+	got := parsePMSet(`-UPS-0 (id=1) --%; discharging; 1:10 remaining present: true
+ -InternalBattery-0 (id=2) 0%; charging; (no estimate) present: true
+ -UPS-1 (id=3) 75%; discharging; 0:30 remaining present: true`, "Normal", 42, 96)
+	if len(got) != 2 {
+		t.Fatalf("want the empty internal battery and valid UPS, got %+v", got)
+	}
+	if b := got[0]; b.Percent != 0 || b.Status != "charging" || b.TimeLeft != "" || b.CycleCount != 42 {
+		t.Errorf("zero-charge battery = %+v", b)
+	}
+	if b := got[1]; b.Percent != 75 || b.TimeLeft != "0:30" {
+		t.Errorf("following UPS = %+v", b)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -20,10 +21,16 @@ import (
 // eighths. Index 0 is unused: no eighths means nothing to draw.
 var subCellBlocks = [8]string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}
 
-func displayPath(path string) string {
+func resolveDisplayHome() string {
 	home, err := os.UserHomeDir()
-	home = strings.TrimSuffix(home, "/")
-	if err != nil || home == "" {
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSuffix(home, "/")
+}
+
+func displayPathWithHome(path, home string) string {
+	if home == "" {
 		return path
 	}
 	if path == home {
@@ -35,18 +42,34 @@ func displayPath(path string) string {
 	return path
 }
 
+func displayPath(path string) string {
+	return displayPathWithHome(path, resolveDisplayHome())
+}
+
 // truncateMiddle trims the middle, keeping head and tail.
 func truncateMiddle(s string, maxWidth int) string {
 	maxWidth = max(0, maxWidth)
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
 	width := displayWidth(s)
 	if width <= maxWidth {
 		return s
 	}
 	if maxWidth < 10 {
-		return ansi.Truncate(s, maxWidth, "")
+		out := ansi.Truncate(s, maxWidth, "")
+		if displayWidth(out) > maxWidth {
+			return ansi.Truncate(ansi.Strip(s), maxWidth, "")
+		}
+		return out
 	}
 	head := (maxWidth - 3) / 3
 	tail := maxWidth - 3 - head
+	left := ansi.Truncate(s, head, "")
+	for head > 0 && displayWidth(left) > head {
+		head--
+		left = ansi.Truncate(s, head, "")
+	}
 	// TruncateLeft keeps a wide grapheme that straddles the cut, so an odd tail
 	// over CJK or flags would overshoot the budget by one cell; cut once more.
 	cut := width - tail
@@ -55,7 +78,16 @@ func truncateMiddle(s string, maxWidth int) string {
 		cut++
 		right = ansi.TruncateLeft(s, cut, "")
 	}
-	return ansi.Truncate(s, head, "") + "..." + right
+	out := left + "..." + right
+	for displayWidth(out) > maxWidth && cut < width {
+		cut++
+		right = ansi.TruncateLeft(s, cut, "")
+		out = left + "..." + right
+	}
+	if displayWidth(out) > maxWidth {
+		return ansi.Truncate(ansi.Strip(out), maxWidth, "")
+	}
+	return out
 }
 
 func formatNumber(n int64) string {
@@ -88,10 +120,12 @@ func formatPercent(percent float64, known bool) string {
 	return fmt.Sprintf("%*s", width, label)
 }
 
-func coloredProgressBar(value, maxValue int64, percent float64) string {
-	barWidth := analyzeBarWidth() // glimwell: stretches with the window
+func coloredProgressBar(value, maxValue int64, percent float64, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	if value <= 0 || maxValue <= 0 {
-		return strings.Repeat(" ", barWidth)
+		return strings.Repeat(" ", width)
 	}
 
 	var barColor string
@@ -111,14 +145,14 @@ func coloredProgressBar(value, maxValue int64, percent float64) string {
 	// two glyph families encode magnitude differently.
 	//
 	// The ratio is taken in float64 rather than scaling the byte count first:
-	// value * barWidth * 8 overflows int64 at 42.7 PB and wraps negative, which
+	// value * width * 8 overflows int64 at 42.7 PB and wraps negative, which
 	// reaches strings.Repeat with a negative count and panics. float64 carries
 	// far more precision than 192 distinct lengths need.
-	eighths := max(int64(math.Round(float64(value)/float64(maxValue)*float64(barWidth)*8)), 0)
+	eighths := max(int64(math.Round(float64(value)/float64(maxValue)*float64(width)*8)), 0)
 	full := int(eighths / 8)
 	remainder := int(eighths % 8)
-	if full >= barWidth {
-		return barColor + strings.Repeat("█", barWidth) + colorReset
+	if full >= width {
+		return barColor + strings.Repeat("█", width) + colorReset
 	}
 
 	if full == 0 && remainder == 0 {
@@ -128,7 +162,7 @@ func coloredProgressBar(value, maxValue int64, percent float64) string {
 		// the bars above it, which is what the old colored sliver did: stacked
 		// down a long tail it formed a bright vertical rule over the least
 		// significant rows.
-		return colorGray + subCellBlocks[1] + strings.Repeat(" ", barWidth-1) + colorReset
+		return colorGray + subCellBlocks[1] + strings.Repeat(" ", width-1) + colorReset
 	}
 
 	var bar strings.Builder
@@ -139,7 +173,7 @@ func coloredProgressBar(value, maxValue int64, percent float64) string {
 		bar.WriteString(subCellBlocks[remainder])
 		drawn++
 	}
-	bar.WriteString(strings.Repeat(" ", barWidth-drawn))
+	bar.WriteString(strings.Repeat(" ", width-drawn))
 	bar.WriteString(colorReset)
 	return bar.String()
 }
@@ -148,18 +182,29 @@ func coloredProgressBar(value, maxValue int64, percent float64) string {
 // combining accents, halfwidth kana, CJK punctuation and joined emoji.
 func displayWidth(s string) int { return ansi.StringWidth(s) }
 
+// Shrink the bar before the name column when a terminal is narrower than the
+// full 24-cell bar layout, keeping 80-column terminals aligned without clipping
+// size units while preserving the 24-cell bar on wider terminals.
+func calculateBarWidth(termWidth int) int {
+	if termWidth <= 0 {
+		termWidth = 85
+	}
+	if w := analyzeBarWidth(); w > barWidth {
+		return w // glimwell: wider windows get a longer bar
+	}
+	return min(barWidth, max(0, termWidth-61))
+}
+
 // calculateNameWidth computes name column width from terminal width.
 func calculateNameWidth(termWidth int) int {
-	const fixedWidth = 61
-	available := termWidth - fixedWidth
-
-	if available < 24 {
-		return 24
+	if termWidth <= 0 {
+		termWidth = 85
 	}
-	if available > classicNameWidth {
+	const fixedWithoutBar = 37
+	if analyzeExtraWidth() > 0 {
 		return analyzeNameWidth() // glimwell: wider windows get longer names
 	}
-	return available
+	return min(60, max(1, termWidth-fixedWithoutBar-calculateBarWidth(termWidth)))
 }
 
 func padName(name string, targetWidth int) string {

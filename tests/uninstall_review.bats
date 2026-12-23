@@ -268,8 +268,11 @@ running_apps=() sudo_apps=() brew_cask_apps=() blocked_apps=() manual_removal_ap
 total_estimated_size=0
 _batch_scan_app_details
 MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< '' > "$HOME/default.out"
-grep -Fq 'Personal data kept:' "$HOME/default.out" || exit 1
-if grep -Fq 'Personal data to remove:' "$HOME/default.out"; then exit 1; fi
+sed $'s/\033\\[[0-9;]*m//g' "$HOME/default.out" > "$HOME/default.txt"
+grep -Fq 'Personal data kept, press D to choose:' "$HOME/default.txt" || exit 1
+if grep -Fq 'Personal data to remove' "$HOME/default.txt"; then exit 1; fi
+# The key hint lives on the heading; the old stray line is gone.
+if grep -Fq 'D choose personal data' "$HOME/default.txt"; then exit 1; fi
 if grep -Fq 'including personal data' "$HOME/default.out"; then exit 1; fi
 [[ $(grep -Fxc "$app" "$HOME/measured") -eq 1 ]] || exit 1
 if grep -Fxq "$data" "$HOME/measured"; then exit 1; fi
@@ -285,6 +288,9 @@ MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< $'d\n'
 [[ $(grep -Fxc "$app" "$HOME/measured") -eq 1 ]] || exit 1
 grep -Fxq "$data" "$HOME/measured" || exit 1
 [[ $total_estimated_size -eq 30 ]] || exit 1
+# Scan, data-review total and the first draw; the redraw after D reuses the
+# size the first draw measured within this confirmation.
+[[ $(grep -Fxc "$cache" "$HOME/measured") -eq 3 ]] || exit 1
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
@@ -310,16 +316,191 @@ paginated_multi_select() { MOLE_SELECTION_RESULT=0; }
 MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< $'d\n'
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
-    local confirmed="${output##*Files to be removed:}"
-    local apps_part="${confirmed%%Personal data to remove:*}"
-    local data_part="${confirmed#*Personal data to remove:}"
+    local plain
+    plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
+    local confirmed="${plain##*Files to be removed:}"
+    local apps_part="${confirmed%%Personal data to remove, press D to choose:*}"
+    local data_part="${confirmed#*Personal data to remove, press D to choose:}"
     # The cache stays beside the app; the chosen data moves under its heading.
-    [[ "$confirmed" == *"Personal data to remove:"* ]] || { echo "$output"; return 1; }
+    [[ "$confirmed" == *"Personal data to remove, press D to choose:"* ]] || { echo "$output"; return 1; }
     [[ "$apps_part" == *"Caches/com.example.app"* ]] || { echo "$output"; return 1; }
     [[ "$apps_part" != *"Application Support/Example"* ]] || { echo "$output"; return 1; }
     [[ "$data_part" == *"Application Support/Example"* ]] || { echo "$output"; return 1; }
-    [[ "$confirmed" != *"Personal data kept:"* ]] || { echo "$output"; return 1; }
+    [[ "$confirmed" != *"Personal data kept"* ]] || { echo "$output"; return 1; }
     [[ "$confirmed" == *"Remove 1 app, "*", including personal data"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a default uninstall starts with the app's own identifier data selected and nothing matched by name" {
+    run env HOME="$HOME/own-data-review" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/ui/menu_paginated.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+id="com.google.GeminiMacOS"
+lib="$HOME/Library"
+app="$HOME/Applications/Gemini.app"
+own=(
+    "$lib/Application Support/$id" "$lib/WebKit/$id" "$lib/HTTPStorages/$id"
+    "$lib/Preferences/$id.plist" "$lib/Containers/$id.WidgetExtension"
+    "$lib/Application Scripts/$id.WidgetExtension" "$lib/Saved Application State/$id.savedState"
+)
+kept=(
+    "$lib/Application Support/Gemini" "$HOME/.gemini" "$lib/Preferences/$id.other.plist"
+    "$lib/Containers/$id.beta" "$lib/Group Containers/group.$id" "$lib/Application Support/$id/nested"
+    "$lib/Containers/com.utmapp.UTM" "$HOME/Documents/$id" "$lib/Application Support/Google/$id"
+)
+mkdir -p "$app" "$lib/Preferences"
+for path in "${own[@]}" "${kept[@]}"; do
+    case "$path" in *.plist) touch "$path" ;; *) mkdir -p "$path" ;; esac
+done
+# The widget is embedded in the app; `.beta` is another product's id.
+_mole_uninstall_embedded_bundle_ids() { printf '%s\n' "$id.WidgetExtension"; }
+for path in "${own[@]}"; do
+    _uninstall_own_identifier_data "$path" "$id" "$id.WidgetExtension" || { echo "not own: $path"; exit 1; }
+done
+for path in "${kept[@]}"; do
+    ! _uninstall_own_identifier_data "$path" "$id" "$id.WidgetExtension" || { echo "taken as own: $path"; exit 1; }
+done
+! _uninstall_own_identifier_data "$lib/Application Support/Gemini" "Gemini" "" || exit 1
+# A service the app embeds under another prefix is shared with its siblings.
+shared="com.google.SharedService"
+mkdir -p "$lib/Containers/$shared"
+! _uninstall_own_identifier_data "$lib/Containers/$shared" "$id" "$shared" || exit 1
+# The Darwin folders count at their own depth only, on both spellings.
+_uninstall_own_identifier_data "/var/folders/z8/abc/C/$id" "$id" "" || exit 1
+_uninstall_own_identifier_data "/private/var/folders/z8/abc/T/$id" "$id" "" || exit 1
+! _uninstall_own_identifier_data "/var/folders/z8/abc/deeper/C/$id" "$id" "" || exit 1
+_uninstall_own_identifier_data "$lib/Cookies/$id.binarycookies" "$id" "" || exit 1
+# Browser profiles keyed by the browser's id are held back like the named ones.
+for browser in net.imput.helium company.thebrowser.Browser com.duckduckgo.macos.browser; do
+    _uninstall_own_identifier_data "$lib/Application Support/$browser" "$browser" "" || exit 1
+    _uninstall_data_preselect_holdback "$lib/Application Support/$browser" || exit 1
+    _uninstall_data_preselect_holdback "$lib/Containers/$browser/Data" || exit 1
+done
+! _uninstall_data_preselect_holdback "$lib/Application Support/$id" || exit 1
+# Case folds as APFS does.
+_uninstall_own_identifier_data "$lib/WebKit/COM.GOOGLE.GEMINIMACOS" "$id" "" || exit 1
+
+list=("${own[@]}" "${kept[@]:0:5}")
+encoded=$(printf '%s\n' "${list[@]}" | base64 | tr -d '\n')
+app_details=("Gemini|$app|$id|12|$encoded||true|false|false|||||none||||")
+running_apps=() sudo_apps=() brew_cask_apps=() leftover_notes=()
+total_estimated_size=12
+get_path_size_kb() { printf '10\n'; }
+calculate_total_size() { if [[ -n "$1" ]]; then printf '1\n'; else printf '0\n'; fi; }
+drain_pending_input() { :; }
+paginated_multi_select() { return 9; }
+MOLE_UNINSTALL_WITH_DATA=own MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+files=$(decode_file_list "$result" Gemini)
+for path in "${own[@]}"; do
+    grep -Fxq -- "$path" <<< "$files" || { echo "not selected: $path"; exit 1; }
+done
+for path in "${kept[@]:0:5}"; do
+    ! grep -Fxq -- "$path" <<< "$files" || { echo "selected: $path"; exit 1; }
+done
+
+# The UTM container is its own identifier data and still held back.
+utm=$(printf '%s\n' "$lib/Containers/com.utmapp.UTM" | base64 | tr -d '\n')
+app_details=("UTM|$app|com.utmapp.UTM|12|$utm||true|false|false|||||none||||")
+MOLE_UNINSTALL_WITH_DATA=own MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+[[ "$(decode_file_list "$result" UTM)" != *"com.utmapp.UTM"* ]] || exit 1
+
+# Ardia keeps its Chromium profiles and session inside its own bundle-ID root.
+ardia="$lib/Application Support/com.ardia.browser"
+ardia_cache="$lib/Caches/com.ardia.browser"
+mkdir -p "$ardia/Chromium/Default" "$ardia_cache" "$HOME/Applications/Ardia.app"
+touch "$ardia/session.json"
+encoded_ardia=$(printf '%s\n' "$ardia" "$ardia_cache" | base64 | tr -d '\n')
+for mode in own 1; do
+    app_details=("Ardia|$HOME/Applications/Ardia.app|com.ardia.browser|12|$encoded_ardia||true|false|false|||||none||||")
+    MOLE_UNINSTALL_WITH_DATA="$mode" MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+    IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+    files=$(decode_file_list "$result" Ardia)
+    grep -Fxq -- "$ardia_cache" <<< "$files" || exit 1
+    ! grep -Fxq -- "$ardia" <<< "$files" || exit 1
+done
+
+# --keep-data starts with none of it.
+app_details=("Gemini|$app|$id|12|$encoded||true|false|false|||||none||||")
+MOLE_UNINSTALL_WITH_DATA=0 MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+[[ "$(decode_file_list "$result" Gemini)" != *"$lib/WebKit/$id"* ]] || exit 1
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"Personal data to remove"* && "$output" == *"Personal data kept"* ]] || { echo "$output"; return 1; }
+}
+
+@test "the Antigravity extension directory is offered as personal data, not removed by default (#2165)" {
+    run env HOME="$HOME/antigravity-review" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/ui/menu_paginated.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+id="com.google.antigravity"
+app="$HOME/Applications/Antigravity.app"
+cache="$HOME/Library/Caches/antigravity-updater"
+dotdir="$HOME/.antigravity"
+mkdir -p "$app" "$cache" "$dotdir"
+
+encoded=$(printf '%s\n' "$cache" "$dotdir" | base64 | tr -d '\n')
+app_details=("Antigravity|$app|$id|12|$encoded||true|false|false|||||none||||")
+running_apps=() sudo_apps=() brew_cask_apps=() leftover_notes=()
+total_estimated_size=12
+get_path_size_kb() { printf '10\n'; }
+calculate_total_size() { if [[ -n "$1" ]]; then printf '1\n'; else printf '0\n'; fi; }
+drain_pending_input() { :; }
+paginated_multi_select() { return 9; }
+MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+files=$(decode_file_list "$result" Antigravity)
+grep -Fxq -- "$cache" <<< "$files" || { echo "not selected: $cache"; exit 1; }
+! grep -Fxq -- "$dotdir" <<< "$files" || { echo "selected: $dotdir"; exit 1; }
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    local plain
+    plain=$(printf '%s' "$output" | sed $'s/\033\\[[0-9;]*m//g')
+    [[ "$plain" == *"Personal data kept"* && "$plain" == *"/.antigravity"* ]] || { echo "$output"; return 1; }
+}
+
+@test "a release-channel data folder is kept by a default uninstall and removed with --with-data (#2603)" {
+    run env HOME="$HOME/channel-review" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/ui/menu_paginated.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+id="com.qoder.app"
+app="$HOME/Applications/Qoder.app"
+own="$HOME/Library/Application Support/$id"
+channel="$HOME/Library/Application Support/$id.stable"
+mkdir -p "$app" "$own" "$channel"
+encoded=$(find_app_files "$id" Qoder "$app" | base64 | tr -d '\n')
+running_apps=() sudo_apps=() brew_cask_apps=() leftover_notes=()
+get_path_size_kb() { printf '10\n'; }
+calculate_total_size() { if [[ -n "$1" ]]; then printf '1\n'; else printf '0\n'; fi; }
+drain_pending_input() { :; }
+paginated_multi_select() { return 9; }
+review() {
+    app_details=("Qoder|$app|$id|12|$encoded||true|false|false|||||none||||")
+    total_estimated_size=12
+    MOLE_UNINSTALL_WITH_DATA="$1" MOLE_DRY_RUN=1 MOLE_TEST_MODE=1 _batch_preview_and_confirm <<< ''
+    IFS='|' read -r _ _ _ _ result _ <<< "${app_details[0]}"
+    printf 'SELECTED:\n'
+    decode_file_list "$result" Qoder
+}
+default_run=$(review own 2>&1)
+selected="${default_run##*SELECTED:}"
+grep -Fxq -- "$own" <<< "$selected" || { echo "own data not selected"; exit 1; }
+! grep -Fxq -- "$channel" <<< "$selected" || { echo "channel folder selected by default"; exit 1; }
+preview=$(printf '%s' "${default_run%%SELECTED:*}" | sed $'s/\033\\[[0-9;]*m//g')
+[[ "$preview" == *"Personal data kept"* && "$preview" == *"/com.qoder.app.stable"* ]] || { echo "$default_run"; exit 1; }
+with_data_run=$(review 1 2>&1)
+selected="${with_data_run##*SELECTED:}"
+grep -Fxq -- "$channel" <<< "$selected" || { echo "$with_data_run"; exit 1; }
+[[ -d "$app" && -d "$own" && -d "$channel" ]] || exit 1
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
 @test "--with-data preselects every app's personal data but holds back browser profiles and App Groups" {
@@ -333,12 +514,13 @@ one_group="$HOME/Library/Group Containers/group.com.example.one"
 two_data="$HOME/Library/Preferences/com.example.two.plist"
 # Upper case on purpose: APFS folds case, so the holdback must too.
 two_profile="$HOME/Library/Application Support/GOOGLE/Chrome"
+dia_profile="$HOME/Library/Application Support/DIA"
 one_app="$HOME/Applications/One.app"
 two_app="$HOME/Applications/Two.app"
-mkdir -p "$one_data" "$one_group" "$two_profile" "$one_app" "$two_app" "$HOME/Library/Preferences"
+mkdir -p "$one_data" "$one_group" "$two_profile" "$dia_profile/User Data/Default" "$one_app" "$two_app" "$HOME/Library/Preferences"
 touch "$two_data"
 one=$(printf '%s\n' "$one_data" "$one_group" | base64 | tr -d '\n')
-two=$(printf '%s\n' "$two_data" "$two_profile" | base64 | tr -d '\n')
+two=$(printf '%s\n' "$two_data" "$two_profile" "$dia_profile" | base64 | tr -d '\n')
 app_details=(
     "One|$one_app|com.example.one|12|$one||true|false|false|||||none||||"
     "Two|$two_app|com.example.two|12|$two||true|false|false|||||none||||"
@@ -358,11 +540,12 @@ IFS='|' read -r _ _ _ _ result _ <<< "${app_details[1]}"
 files=$(decode_file_list "$result" Two)
 [[ "$files" == *"$two_data"* ]] || exit 1
 [[ "$files" != *"$two_profile"* ]] || exit 1
+[[ "$files" != *"$dia_profile"* ]] || exit 1
 [[ -d "$one_data" && -f "$two_data" && -d "$two_profile" ]] || exit 1
 SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
     local kept="${output##*Personal data kept:}"
-    [[ "$kept" == *"group.com.example.one"* && "$kept" == *"GOOGLE/Chrome"* ]] || { echo "$output"; return 1; }
+    [[ "$kept" == *"group.com.example.one"* && "$kept" == *"GOOGLE/Chrome"* && "$kept" == *"Application Support/DIA"* ]] || { echo "$output"; return 1; }
     [[ "$kept" != *"Application Support/One"* && "$kept" != *"com.example.two.plist"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *", including personal data"* ]] || { echo "$output"; return 1; }
 }
@@ -515,6 +698,34 @@ SH
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "--with-data holds back the legacy LM Studio home with its models and chats" {
+    run env HOME="$HOME/lmstudio-holdback" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+legacy="$HOME/.cache/lm-studio"
+mkdir -p "$legacy/models/example" "$HOME/Library/Application Support/ExampleChat"
+# LM Studio 0.3.5 and earlier kept models, presets and chats here, and
+# find_app_files really emits it for the app.
+grep -Fx "$legacy" <<< "$(find_app_files com.lmstudio.lmstudio "LM Studio")" || exit 1
+for path in "$legacy" "$legacy/models"; do
+    _uninstall_data_preselect_holdback "$path" || { echo "selected: $path"; exit 1; }
+done
+if _uninstall_data_preselect_holdback "$legacy-backup"; then exit 1; fi
+files=$(printf '%s\n' "$legacy" "$HOME/Library/Application Support/ExampleChat")
+encoded=$(printf '%s' "$files" | base64 | tr -d '\n')
+_review_original_details=("LM Studio|$HOME/Applications/LM Studio.app|com.lmstudio.lmstudio|1|$encoded|")
+_review_personal_paths=() _review_selected_paths=() _review_auto_files=() _review_personal_files=() _review_app_sizes=()
+calculate_total_size() { printf '1\n'; }
+MOLE_UNINSTALL_WITH_DATA=1 _uninstall_prepare_data_review
+# Still listed, so D can select it.
+[[ "${_review_personal_paths[*]}" == *.cache/lm-studio* ]] || exit 1
+[[ "${_review_selected_paths[*]}" != *.cache/lm-studio* ]] || exit 1
+[[ "${_review_selected_paths[*]}" == *ExampleChat* ]] || exit 1
+SH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "without Full Disk Access, other apps' container rows are listed unmeasured" {
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
 set -euo pipefail
@@ -536,10 +747,10 @@ mkdir -p "$container/Data" "$group/Data" "$support"
 files=$(printf '%s\n%s\n%s' "$container" "$group" "$support")
 
 MOLE_HAS_FDA=0
-[[ "$(format_uninstall_preview_path "$container")" != *", "* ]] || exit 1
-[[ "$(format_uninstall_preview_path "$group")" != *", "* ]] || exit 2
+[[ "$(_uninstall_measure_preview_path_line "$container")" != *"· "* ]] || exit 1
+[[ "$(_uninstall_measure_preview_path_line "$group")" != *"· "* ]] || exit 2
 [[ "$(calculate_total_size "$files")" == 8 ]] || exit 3
-[[ "$(format_uninstall_preview_path "$support")" == *", "* ]] || exit 4
+[[ "$(_uninstall_measure_preview_path_line "$support")" == *"· "* ]] || exit 4
 if grep -F -e "Containers" "$log"; then exit 5; fi
 
 : > "$log"; MOLE_HAS_FDA=unknown
@@ -562,6 +773,51 @@ mkdir -p "$container/Data" "$group/Data"
 : > "$log"; MOLE_HAS_FDA=1
 [[ "$(calculate_total_size "$files")" == 24 ]] || exit 13
 [[ "$(grep -c "Containers" "$log")" == 2 ]] || exit 14
+echo ok
+SCRIPT
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ok"* ]]
+}
+
+@test "Orion and WebKit browser stores are held back in own mode, batch preselect is order-independent, and embedded ids load lazily" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'SCRIPT'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/uninstall/batch.sh"
+
+# 1. Orion + WebKit/HTTPStorages/Cookies holdbacks
+mkdir -p \
+    "$HOME/Library/Application Support/Orion" \
+    "$HOME/Library/Application Support/com.kagi.kagimacos" \
+    "$HOME/Library/WebKit/com.kagi.kagimacos" \
+    "$HOME/Library/HTTPStorages/com.kagi.kagimacos" \
+    "$HOME/Library/Cookies"
+: > "$HOME/Library/Cookies/com.kagi.kagimacos.binarycookies"
+
+for p in \
+    "$HOME/Library/Application Support/Orion" \
+    "$HOME/Library/Application Support/com.kagi.kagimacos" \
+    "$HOME/Library/WebKit/com.kagi.kagimacos" \
+    "$HOME/Library/HTTPStorages/com.kagi.kagimacos" \
+    "$HOME/Library/Cookies/com.kagi.kagimacos.binarycookies"; do
+    _uninstall_data_preselect_holdback "$p" || { echo "expected holdback for $p"; exit 1; }
+done
+
+# 2. Batch preselect is order-independent in own mode and embedded bundle ids stay lazy
+embedded_calls=0
+_mole_uninstall_embedded_bundle_ids() { embedded_calls=$((embedded_calls + 1)); }
+shared_path="$HOME/Library/Application Support/com.example.second"
+mkdir -p "$shared_path"
+encoded=$(printf '%s' "$shared_path" | base64 | tr -d '\n')
+_review_original_details=(
+    "FirstApp|$HOME/Applications/FirstApp.app|com.example.first|1|$encoded|"
+    "SecondApp|$HOME/Applications/SecondApp.app|com.example.second|1|$encoded|"
+)
+_review_personal_paths=() _review_selected_paths=() _review_auto_files=() _review_personal_files=() _review_app_sizes=()
+calculate_total_size() { printf '1\n'; }
+MOLE_UNINSTALL_WITH_DATA=own _uninstall_prepare_data_review
+[[ "$embedded_calls" -eq 0 ]] || { echo "embedded ids called $embedded_calls times"; exit 2; }
+[[ "${_review_selected_paths[*]}" == *"$shared_path"* ]] || { echo "selected: ${_review_selected_paths[*]}"; exit 3; }
 echo ok
 SCRIPT
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }

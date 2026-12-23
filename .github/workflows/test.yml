@@ -32,6 +32,12 @@ jobs:
     # own, where test.sh still runs them one at a time; the parallel shard gets
     # every other file. SERIAL must list exactly the files test.sh routes to its
     # sequential run, which tests/scripts.bats checks.
+    #
+    # The parallel shard set the wall clock (about 13.5 minutes against the
+    # serial shard's 8.3), so it runs Bats only (MOLE_TEST_BATS_ONLY) and
+    # leaves test lint, Go tests and the install check to the serial shard,
+    # which also takes the purge files (SERIAL_SHARD_ALSO, about 330s of Bats
+    # there) in its parallel batch before the sequential files.
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +52,7 @@ jobs:
         run: brew install bats-core shellcheck coreutils parallel fd
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 
@@ -57,7 +63,9 @@ jobs:
           # call while still leaving several times the local measurement.
           MOLE_PERF_BYTES_TO_HUMAN_LIMIT_MS: "1000"
           MOLE_PERF_NORMALIZE_PATHS_LIMIT_MS: "10000"
-          MOLE_TEST_JOBS: "6"
+          # Hosted macos-26 has 3 vCPUs; 4 workers overlap I/O waits without
+          # 2x fork-lock thrashing when heavy suites start concurrently via LPT.
+          MOLE_TEST_JOBS: "4"
           # Emits a "Slowest test files" table at the end of the run. Parallel
           # TAP output cannot be attributed to a file, so without this a single
           # slow file that sets the whole job's wall clock stays invisible.
@@ -67,12 +75,13 @@ jobs:
           LC_ALL: en_US.UTF-8
           SHARD: ${{ matrix.shard }}
           SERIAL: core_performance regression core_safe_functions clean_system_caches optimize uninstall_menu cli uninstall_review history glimwell_optimize
+          SERIAL_SHARD_ALSO: purge purge_guards purge_extended
         run: |
           serial_files=()
           other_files=()
           while IFS= read -r file; do
             name=$(basename "$file" .bats)
-            if [[ " $SERIAL " == *" $name "* ]]; then
+            if [[ " $SERIAL $SERIAL_SHARD_ALSO " == *" $name "* ]]; then
               serial_files+=("$file")
             else
               other_files+=("$file")
@@ -81,7 +90,7 @@ jobs:
           if [[ "$SHARD" == serial ]]; then
             ./scripts/test.sh "${serial_files[@]}"
           else
-            ./scripts/test.sh "${other_files[@]}"
+            MOLE_TEST_BATS_ONLY=1 ./scripts/test.sh "${other_files[@]}"
           fi
 
   compatibility:
@@ -107,7 +116,7 @@ jobs:
         run: brew install bats-core coreutils
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
 

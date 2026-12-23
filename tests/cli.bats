@@ -237,6 +237,40 @@ EOF
 	[[ "$output" == *"Channel: Nightly"* ]]
 }
 
+@test "mole --version reports SIP status without here-document temp files" {
+	if ! command -v sandbox-exec > /dev/null 2>&1 ||
+		! sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2> /dev/null; then
+		skip "sandbox-exec unavailable"
+	fi
+
+	local fake_bin scratch profile
+	fake_bin="$(mktemp -d "${BATS_TEST_TMPDIR}/fake-bin.XXXXXX")"
+	scratch="$(mktemp -d "${BATS_TEST_TMPDIR}/scratch.XXXXXX")"
+	cat > "$fake_bin/csrutil" <<'SCRIPT'
+#!/bin/bash
+printf 'System Integrity Protection status: %s.\n' "$SAMPLE_SIP"
+SCRIPT
+	chmod +x "$fake_bin/csrutil"
+	profile='(version 1)(allow default)(deny network*)(deny file-write* (regex #"/sh-thd.*"))'
+
+	local sample expected
+	for sample in enabled disabled unavailable; do
+		case "$sample" in
+			enabled) expected="Enabled" ;;
+			disabled) expected="Disabled" ;;
+			*) expected="Unknown" ;;
+		esac
+		run sandbox-exec -p "$profile" env HOME="$HOME" \
+			PATH="$fake_bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+			MOLE_TEST_MODE=1 MOLE_TEST_NO_AUTH=1 NO_COLOR=1 TERM=xterm \
+			TMPDIR="$scratch" SAMPLE_SIP="$sample" \
+			/bin/bash "$PROJECT_ROOT/mole" --version
+		[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+		[[ "$output" == *"SIP: $expected"$'\n'* ]] || { echo "$output"; return 1; }
+		[[ "$output" != *"cannot create temp file"* ]] || { echo "$output"; return 1; }
+	done
+}
+
 @test "mole unknown command returns error" {
 	run env HOME="$HOME" "$PROJECT_ROOT/mole" unknown-command
 	[ "$status" -ne 0 ]
@@ -418,6 +452,34 @@ EOF
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "show_main_menu renders banner and update notice without here-document temp files" {
+	if ! command -v sandbox-exec > /dev/null 2>&1 ||
+		! sandbox-exec -p '(version 1)(allow default)' /usr/bin/true 2> /dev/null; then
+		skip "sandbox-exec unavailable"
+	fi
+
+	local scratch profile
+	scratch="$(mktemp -d "${BATS_TEST_TMPDIR}/scratch.XXXXXX")"
+	profile='(version 1)(allow default)(deny network*)(deny file-write* (regex #"/sh-thd.*"))'
+
+	run sandbox-exec -p "$profile" env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" \
+		MOLE_TEST_MODE=1 MOLE_SKIP_MAIN=1 MOLE_TEST_NO_AUTH=1 NO_COLOR=1 TERM=xterm \
+		TMPDIR="$scratch" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/mole"
+MAIN_MENU_BANNER=$'Mole demo\nsecond line'
+MAIN_MENU_UPDATE_MESSAGE="A new version is available"
+MAIN_MENU_SHOW_UPDATE=false
+show_main_menu 1 true
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Mole demo"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"second line"* ]] || { echo "$output"; return 1; }
+	[[ "$output" == *"A new version is available"* ]] || { echo "$output"; return 1; }
+	[[ "$output" != *"cannot create temp file"* ]] || { echo "$output"; return 1; }
+}
+
 @test "interactive_main_menu ignores U shortcut when update notice is hidden" {
 	run /bin/bash --noprofile --norc <<'EOF'
 set -euo pipefail
@@ -484,6 +546,64 @@ EOF
 
 	[ "$status" -eq 0 ]
 	[[ "$output" == *"UPDATE_CALLED"* ]]
+}
+
+@test "interactive_main_menu U shortcut runs the update the notice offers" {
+	# The nightly notice tells the user to run `mo update --nightly`. A plain
+	# update_mole on a nightly install switches it to stable, so U has to ask for
+	# the nightly update. Everything else keeps the plain update: a stable
+	# notice, a nightly notice another copy left in the shared cache for a stable
+	# install, and a Homebrew install, which has no nightly update to run.
+	run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+HOME="$(mktemp -d)"
+export HOME MOLE_TEST_MODE=1 MOLE_SKIP_MAIN=1
+# Glimwell: this drives Mole's own update notice, which Glimwell otherwise replaces.
+export GLIMWELL_TEST_MOLE_UPDATER=1
+export MOLE_CONFIG_DIR="$HOME/config"
+mkdir -p "$HOME/.cache/mole" "$MOLE_CONFIG_DIR"
+msg_cache="$HOME/.cache/mole/update_message"
+receipt="$MOLE_CONFIG_DIR/install_channel"
+nightly_notice='New nightly commit bbbbbbb available, run mo update --nightly'
+source "$PROJECT_ROOT/mole"
+show_brand_banner() { :; }
+show_main_menu() { :; }
+hide_cursor() { :; }
+show_cursor() { :; }
+clear() { :; }
+update_mole() { echo "UPDATE_CALLED:$*"; }
+read_key() { echo "UPDATE"; }
+press_u() {
+    printf '%s\n' "$2" > "$msg_cache"
+    printf 'CHANNEL=%s\n' "$1" > "$receipt"
+    ( interactive_main_menu )
+}
+is_homebrew_install() { return 1; }
+press_u nightly "$nightly_notice"
+press_u nightly 'Update 9.8.7 available, run mo update'
+press_u stable "$nightly_notice"
+# No receipt of its own: the default one belongs to another install.
+mkdir -p "$HOME/.config/mole"
+printf 'CHANNEL=nightly\n' > "$HOME/.config/mole/install_channel"
+printf '%s\n' "$nightly_notice" > "$msg_cache"
+rm -f "$receipt"
+( interactive_main_menu )
+is_homebrew_install() { return 0; }
+press_u nightly "$nightly_notice"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	local expected=("UPDATE_CALLED:false true" "UPDATE_CALLED:" "UPDATE_CALLED:" "UPDATE_CALLED:" "UPDATE_CALLED:")
+	local i
+	for i in 0 1 2 3 4; do
+		[[ "${lines[$i]}" == "${expected[$i]}" ]] || {
+			echo "case $i: $output"
+			return 1
+		}
+	done
 }
 
 @test "interactive_main_menu quits on EOF but keeps running through idle ticks" {
@@ -711,6 +831,346 @@ EOF
 	[ "$status" -ne 0 ]
 }
 
+@test "disable_touchid empties a sudo_local that holds only the pam_tid line" {
+	pam_file="$HOME/pam_lone_line"
+	pam_local="$HOME/sudo_local_lone_line"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	# What `echo "auth sufficient pam_tid.so" | sudo tee /etc/pam.d/sudo_local`
+	# leaves: grep -v keeps no line, exits 1, and set -e stopped the command.
+	printf 'auth       sufficient     pam_tid.so\n' >"$pam_local"
+
+	fake_bin="$HOME/fake-bin-lone-line"
+	create_fake_utils "$fake_bin"
+
+	cp "$pam_file" "$pam_file.before"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Touch ID disabled"* ]] || { echo "$output"; return 1; }
+	[ -f "$pam_local" ] && [ ! -s "$pam_local" ] || { cat "$pam_local"; return 1; }
+	cmp -s "$pam_file" "$pam_file.before"
+}
+
+@test "disable_touchid keeps other sudo_local rules when noclobber is inherited" {
+	pam_file="$HOME/pam_noclobber"
+	pam_local="$HOME/sudo_local_noclobber"
+	cat >"$pam_file" <<'EOF'
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	cat >"$pam_local" <<'EOF'
+auth       optional       pam_reattach.so
+auth       sufficient     pam_tid.so
+EOF
+
+	fake_bin="$HOME/fake-bin-noclobber"
+	create_fake_utils "$fake_bin"
+
+	# noclobber makes `>` refuse the file mktemp just created; Bash reports
+	# that as status 1, the same status grep -v gives when it keeps no line.
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -Fxq 'auth       optional       pam_reattach.so' "$pam_local" || { cat "$pam_local"; return 1; }
+	run grep "pam_tid.so" "$pam_local"
+	[ "$status" -ne 0 ]
+}
+
+@test "disable_touchid leaves sudo_local unchanged when the temp file cannot be written" {
+	pam_file="$HOME/pam_unwritable_temp"
+	pam_local="$HOME/sudo_local_unwritable_temp"
+	cat >"$pam_file" <<'EOF'
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	cat >"$pam_local" <<'EOF'
+auth       optional       pam_reattach.so
+auth       sufficient     pam_tid.so
+EOF
+	cp "$pam_local" "$pam_local.before"
+
+	fake_bin="$HOME/fake-bin-unwritable-temp"
+	create_fake_utils "$fake_bin"
+	# The redirect onto a read-only temp file fails with status 1.
+	cat >"$fake_bin/mktemp" <<'SCRIPT'
+#!/usr/bin/env bash
+path=$(/usr/bin/mktemp "$@") || exit
+[[ -f "$path" ]] && chmod 400 "$path"
+printf '%s\n' "$path"
+SCRIPT
+	chmod +x "$fake_bin/mktemp"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -ne 0 ] || { echo "$output"; return 1; }
+	cmp -s "$pam_local" "$pam_local.before" || { cat "$pam_local"; return 1; }
+}
+
+@test "disable_touchid leaves sudo_local unchanged when grep reports an error" {
+	pam_file="$HOME/pam_read_error"
+	pam_local="$HOME/sudo_local_read_error"
+	cat >"$pam_file" <<'EOF'
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	cat >"$pam_local" <<'EOF'
+auth       sufficient     pam_tid.so
+auth       optional       pam_reattach.so
+EOF
+	cp "$pam_local" "$pam_local.before"
+
+	fake_bin="$HOME/fake-bin-read-error"
+	create_fake_utils "$fake_bin"
+	# grep exits 2 when it reports an error.
+	cat >"$fake_bin/grep" <<'SCRIPT'
+#!/usr/bin/env bash
+if [[ "$1" == "-v" ]]; then
+	exit 2
+fi
+exec /usr/bin/grep "$@"
+SCRIPT
+	chmod +x "$fake_bin/grep"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -ne 0 ] || { echo "$output"; return 1; }
+	cmp -s "$pam_local" "$pam_local.before" || { cat "$pam_local"; return 1; }
+}
+
+@test "disable_touchid strips a single-line legacy sudo file under noclobber" {
+	pam_file="$HOME/pam_legacy_lone_noclobber"
+	printf 'auth       sufficient     pam_tid.so\n' >"$pam_file"
+
+	fake_bin="$HOME/fake-bin-legacy-lone"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$HOME/missing_sudo_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Touch ID disabled"* ]] || { echo "$output"; return 1; }
+	[ -f "$pam_file" ] && [ ! -s "$pam_file" ] || { cat "$pam_file"; return 1; }
+}
+
+@test "disable_touchid strips legacy sudo alongside sudo_local under noclobber" {
+	pam_file="$HOME/pam_both_noclobber"
+	pam_local="$HOME/sudo_local_both_noclobber"
+	cat >"$pam_file" <<'EOF'
+auth       include        sudo_local
+auth       sufficient     pam_tid.so
+EOF
+	printf 'auth       sufficient     pam_tid.so\n' >"$pam_local"
+
+	fake_bin="$HOME/fake-bin-both-noclobber"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -Fxq 'auth       include        sudo_local' "$pam_file" || { cat "$pam_file"; return 1; }
+	run grep "pam_tid.so" "$pam_file"
+	[ "$status" -ne 0 ]
+}
+
+@test "enable_touchid inserts and migrates legacy sudo rules under noclobber" {
+	pam_legacy="$HOME/pam_enable_legacy_noclobber"
+	cat >"$pam_legacy" <<'EOF'
+# sudo: auth account password session
+auth       sufficient     pam_opendirectory.so
+EOF
+	fake_bin="$HOME/fake-bin-enable-noclobber"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_legacy" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$HOME/missing_sudo_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -q "pam_tid.so" "$pam_legacy" || { cat "$pam_legacy"; return 1; }
+
+	pam_migrate="$HOME/pam_migrate_noclobber"
+	pam_local="$HOME/sudo_local_migrate_noclobber"
+	cat >"$pam_migrate" <<'EOF'
+auth       include        sudo_local
+auth       sufficient     pam_tid.so
+EOF
+	printf '# sudo_local: local customizations for sudo\n' >"$pam_local"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_migrate" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -q "pam_tid.so" "$pam_local" || { cat "$pam_local"; return 1; }
+	run grep "pam_tid.so" "$pam_migrate"
+	[ "$status" -ne 0 ]
+}
+
+@test "enable_touchid appends cleanly when existing sudo_local PAM rule lacks a trailing newline" {
+	pam_file="$HOME/pam_nolf_rule"
+	pam_local="$HOME/sudo_local_nolf_rule"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	printf 'auth       optional       pam_reattach.so' >"$pam_local"
+
+	fake_bin="$HOME/fake-bin-nolf-rule"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -Fxq 'auth       optional       pam_reattach.so' "$pam_local" || { cat "$pam_local"; return 1; }
+	grep -Fxq 'auth       sufficient     pam_tid.so' "$pam_local" || { cat "$pam_local"; return 1; }
+	[ "$(wc -l < "$pam_local" | tr -d ' ')" -eq 2 ] || { cat "$pam_local"; return 1; }
+}
+
+@test "enable_touchid enables Touch ID when existing sudo_local comment lacks a trailing newline" {
+	pam_file="$HOME/pam_nolf_comment"
+	pam_local="$HOME/sudo_local_nolf_comment"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+	printf '# sudo_local: local customizations for sudo' >"$pam_local"
+
+	fake_bin="$HOME/fake-bin-nolf-comment"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -Fxq '# sudo_local: local customizations for sudo' "$pam_local" || { cat "$pam_local"; return 1; }
+	grep -Fxq 'auth       sufficient     pam_tid.so' "$pam_local" || { cat "$pam_local"; return 1; }
+
+	run env MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" status
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Touch ID is enabled for sudo"* ]] || { echo "$output"; return 1; }
+}
+
+@test "enable_touchid creates sudo_local via secure_install_pam without tee" {
+	pam_file="$HOME/pam_atomic_create"
+	pam_local="$HOME/sudo_local_atomic_create"
+	sudo_log="$HOME/sudo_atomic_create.log"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_opendirectory.so
+EOF
+
+	fake_bin="$HOME/fake-bin-atomic-create"
+	create_fake_utils "$fake_bin"
+	cat >"$fake_bin/sudo" <<'SCRIPT'
+#!/usr/bin/env bash
+if [[ "$1" == "-n" || "$1" == "-v" ]]; then
+    exit 0
+fi
+printf '%s\n' "$*" >> "$SUDO_CALL_LOG"
+exec "$@"
+SCRIPT
+	chmod +x "$fake_bin/sudo"
+	cat >"$fake_bin/tee" <<'SCRIPT'
+#!/usr/bin/env bash
+echo "unexpected tee invocation" >&2
+exit 99
+SCRIPT
+	chmod +x "$fake_bin/tee"
+
+	run env PATH="$fake_bin:$PATH" SUDO_CALL_LOG="$sudo_log" MOLE_TEST_MODE=1 SHELLOPTS=noclobber \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -Fxq '# sudo_local: local customizations for sudo' "$pam_local" || { cat "$pam_local"; return 1; }
+	grep -Fxq 'auth       sufficient     pam_tid.so' "$pam_local" || { cat "$pam_local"; return 1; }
+	[ "$(wc -l < "$sudo_log" | tr -d ' ')" -eq 1 ] || { cat "$sudo_log"; return 1; }
+	local sudo_call
+	sudo_call=$(cat "$sudo_log")
+	[[ "$sudo_call" == "install -m 444 -o root -g wheel "*" $pam_local" ]] || { cat "$sudo_log"; return 1; }
+	! grep -q "tee" "$sudo_log" || { cat "$sudo_log"; return 1; }
+
+	local perms
+	perms=$(/usr/bin/stat -f "%Lp" "$pam_local" 2>/dev/null || stat -c "%a" "$pam_local" 2>/dev/null)
+	[ "$perms" = "444" ]
+}
+
+@test "enable_touchid refuses a directory at sudo_local and keeps legacy sudo intact" {
+	pam_file="$HOME/pam_dir_target"
+	pam_local="$HOME/sudo_local_dir_target"
+	cat >"$pam_file" <<'EOF'
+# sudo: auth account password session
+auth       include        sudo_local
+auth       sufficient     pam_tid.so
+auth       sufficient     pam_opendirectory.so
+EOF
+	cp "$pam_file" "$pam_file.before"
+	mkdir -p "$pam_local"
+
+	fake_bin="$HOME/fake-bin-dir-target"
+	create_fake_utils "$fake_bin"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$pam_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" enable
+	[ "$status" -ne 0 ] || { echo "$output"; return 1; }
+	[ -d "$pam_local" ] || return 1
+	[ -z "$(ls -A "$pam_local")" ] || { ls -la "$pam_local"; return 1; }
+	cmp -s "$pam_file" "$pam_file.before" || { cat "$pam_file"; return 1; }
+}
+
+@test "disable_touchid leaves legacy sudo unchanged when temp write fails" {
+	pam_file="$HOME/pam_legacy_unwritable_temp"
+	cat >"$pam_file" <<'EOF'
+auth       sufficient     pam_tid.so
+auth       sufficient     pam_opendirectory.so
+EOF
+	cp "$pam_file" "$pam_file.before"
+
+	fake_bin="$HOME/fake-bin-legacy-unwritable"
+	create_fake_utils "$fake_bin"
+	cat >"$fake_bin/mktemp" <<'SCRIPT'
+#!/usr/bin/env bash
+path=$(/usr/bin/mktemp "$@") || exit
+[[ -f "$path" ]] && chmod 400 "$path"
+printf '%s\n' "$path"
+SCRIPT
+	chmod +x "$fake_bin/mktemp"
+
+	run env PATH="$fake_bin:$PATH" MOLE_TEST_MODE=1 \
+		MOLE_PAM_SUDO_FILE="$pam_file" \
+		MOLE_PAM_SUDO_LOCAL_FILE="$HOME/missing_sudo_local" \
+		"$PROJECT_ROOT/bin/touchid.sh" disable
+	[ "$status" -ne 0 ] || { echo "$output"; return 1; }
+	cmp -s "$pam_file" "$pam_file.before" || { cat "$pam_file"; return 1; }
+}
+
 @test "touchid enable and disable each leave an operations.log row" {
 	pam_file="$HOME/pam_logged"
 	cat >"$pam_file" <<'EOF'
@@ -886,8 +1346,134 @@ assert 'overview' in data, 'missing overview'
 assert 'entries' in data, 'missing entries'
 assert 'total_size' in data, 'missing total_size'
 assert 'total_files' in data, 'missing total_files'
+assert 'duration_ms' in data and isinstance(data['duration_ms'], int) and data['duration_ms'] >= 0, 'missing or invalid duration_ms'
 assert isinstance(data['entries'], list), 'entries is not a list'
 "
+}
+
+@test "mo analyze --json with multiple paths outputs JSONL" {
+	if [[ ! -x "${ANALYZE_BIN:-}" ]]; then
+		skip "analyze binary not available (go not installed?)"
+	fi
+
+	local dir_a="$HOME/analyze-multi-a"
+	local dir_b="$HOME/analyze-multi-b"
+	mkdir -p "$dir_a" "$dir_b"
+	printf 'hello' > "$dir_a/one.txt"
+	printf 'world!' > "$dir_b/two.txt"
+
+	run "$ANALYZE_BIN" --json "$dir_a" "$dir_b"
+	[ "$status" -eq 0 ]
+
+	printf '%s\n' "$output" | python3 -c "
+import sys, json
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+assert len(lines) == 2, f'expected 2 JSONL lines, got {len(lines)}'
+for line in lines:
+    rec = json.loads(line)
+    assert rec['overview'] is False
+    assert isinstance(rec['duration_ms'], int) and rec['duration_ms'] >= 0
+"
+}
+
+@test "mole fast-dispatches analyze --json without sourcing common.sh" {
+	local fake_root="$HOME/fast-dispatch-root"
+	mkdir -p "$fake_root/bin" "$fake_root/lib/core"
+	cp "$PROJECT_ROOT/mole" "$fake_root/mole"
+	chmod +x "$fake_root/mole"
+	cat > "$fake_root/lib/core/common.sh" << 'EOF'
+echo "ERROR: common.sh should not be sourced for analyze --json" >&2
+exit 99
+EOF
+	cat > "$fake_root/bin/analyze-go" << 'EOF'
+#!/bin/bash
+printf 'FAST:%s\n' "$*"
+EOF
+	chmod +x "$fake_root/bin/analyze-go"
+
+	run "$fake_root/mole" analyze --json /tmp /var
+	[ "$status" -eq 0 ]
+	[[ "$output" == "FAST:--json /tmp /var" ]]
+}
+
+@test "mole fast-dispatch appends /usr/sbin and /sbin to PATH without duplicating" {
+	local fake_root="$HOME/fast-dispatch-path-root"
+	mkdir -p "$fake_root/bin" "$fake_root/lib/core"
+	cp "$PROJECT_ROOT/mole" "$fake_root/mole"
+	chmod +x "$fake_root/mole"
+	cat > "$fake_root/lib/core/common.sh" << 'EOF'
+echo "ERROR: common.sh should not be sourced during early dispatch" >&2
+exit 99
+EOF
+	cat > "$fake_root/bin/status-go" << 'EOF'
+#!/bin/bash
+printf 'BIN=status PATH=%s ARGS=%s\n' "$PATH" "$*"
+EOF
+	cat > "$fake_root/bin/analyze-go" << 'EOF'
+#!/bin/bash
+printf 'BIN=analyze PATH=%s ARGS=%s\n' "$PATH" "$*"
+EOF
+	chmod +x "$fake_root/bin/status-go" "$fake_root/bin/analyze-go"
+
+	run env HOME="$HOME" PATH="/usr/bin:/bin" "$fake_root/mole" status --json
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "BIN=status PATH=/usr/bin:/bin:/usr/sbin:/sbin ARGS=--json" ]] || { echo "$output"; return 1; }
+
+	run env HOME="$HOME" PATH="/usr/bin:/bin" "$fake_root/mole" analyze --json /tmp
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "BIN=analyze PATH=/usr/bin:/bin:/usr/sbin:/sbin ARGS=--json /tmp" ]] || { echo "$output"; return 1; }
+
+	# Existing entries stay in order without duplicating /usr/sbin or /sbin.
+	run env HOME="$HOME" PATH="/custom/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$fake_root/mole" status --json
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "BIN=status PATH=/custom/bin:/usr/sbin:/usr/bin:/sbin:/bin ARGS=--json" ]] || { echo "$output"; return 1; }
+
+	# Prefix-similar entries must not suppress appending /usr/sbin or /sbin.
+	run env HOME="$HOME" PATH="/usr/sbin/custom:/sbin/custom:/usr/bin:/bin" "$fake_root/mole" status --json
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "BIN=status PATH=/usr/sbin/custom:/sbin/custom:/usr/bin:/bin:/usr/sbin:/sbin ARGS=--json" ]] || { echo "$output"; return 1; }
+}
+
+@test "mole preserves --debug and flag names passed after --" {
+	local fake_root="$HOME/double-dash-root"
+	mkdir -p "$fake_root/bin" "$fake_root/lib/core"
+	cp "$PROJECT_ROOT/mole" "$fake_root/mole"
+	chmod +x "$fake_root/mole"
+	cat > "$fake_root/lib/core/common.sh" << 'EOF'
+echo "ERROR: common.sh should not be sourced for analyze" >&2
+exit 99
+EOF
+	cat > "$fake_root/bin/analyze-go" << 'EOF'
+#!/bin/bash
+printf 'DEBUG=%s ARGS=%s\n' "${MO_DEBUG:-0}" "$*"
+EOF
+	chmod +x "$fake_root/bin/analyze-go"
+
+	run env HOME="$HOME" "$fake_root/mole" analyze -- --debug ordinary
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "DEBUG=0 ARGS=-- --debug ordinary" ]] || { echo "$output"; return 1; }
+
+	run env HOME="$HOME" "$fake_root/mole" analyze --json -- --debug ordinary
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "DEBUG=0 ARGS=--json -- --debug ordinary" ]] || { echo "$output"; return 1; }
+
+	run env HOME="$HOME" "$fake_root/mole" analyze --debug -- --debug
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "DEBUG=1 ARGS=-- --debug" ]] || { echo "$output"; return 1; }
+
+	run env HOME="$HOME" "$fake_root/mole" analyze -- --json
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "DEBUG=0 ARGS=-- --json" ]] || { echo "$output"; return 1; }
+
+	cat > "$HOME/collect_args_check.sh" << 'EOF'
+#!/bin/bash
+source "$1"
+mole_collect_cli_args clean -- --debug
+printf '%s|%s\n' "$MOLE_CLI_DEBUG" "${MOLE_CLI_ARGS[*]}"
+EOF
+	run env HOME="$HOME" MOLE_TEST_MODE=1 MOLE_SKIP_MAIN=1 bash "$HOME/collect_args_check.sh" "$PROJECT_ROOT/mole"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == "false|clean -- --debug" ]] || { echo "$output"; return 1; }
 }
 
 @test "mo analyze --json entries contain required fields" {
@@ -1063,8 +1649,40 @@ PY
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }
 
+@test "main menu and interactive commands report Mole through OSC 7501 (#2072)" {
+	command -v python3 >/dev/null 2>&1 || skip "python3 not available"
+	run python3 "$PROJECT_ROOT/tests/program_status_pty.py"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "e2e harness keeps failed prerequisites from authorizing later mutations" {
 	command -v python3 >/dev/null 2>&1 || skip "python3 not available"
 	run env MOLE_TEST_NO_AUTH=1 PYTHONDONTWRITEBYTECODE=1 python3 "$PROJECT_ROOT/tests/e2e_harness_test.py"
 	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "mole --version recognizes only a same-prefix Homebrew opt alias" {
+	local prefix="$BATS_TEST_TMPDIR/brew prefix" keg root
+	mkdir -p "$prefix/opt" "$prefix/other/opt"
+	for keg in 9.9.9 HEAD-1a2b3c4; do
+		root="$prefix/Cellar/mole/$keg"
+		mkdir -p "$root/bin" "$root/libexec"
+		cp "$PROJECT_ROOT/mole" "$root/libexec/mole"
+		ln -s "$PROJECT_ROOT/lib" "$root/libexec/lib"
+		ln -s "$PROJECT_ROOT/bin" "$root/libexec/bin"
+		ln -s ../libexec/mole "$root/bin/mole"
+		ln -sfn "../Cellar/mole/$keg" "$prefix/opt/mole"
+		run "$prefix/opt/mole/bin/mole" --version
+		[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+		if [[ "$keg" == HEAD-* ]]; then
+			[[ "$output" == *"Install: Homebrew (HEAD 1a2b3c4)"* ]] || return 1
+		else
+			[[ "$output" == *"Install: Homebrew"$'\n'* ]] || return 1
+		fi
+	done
+
+	ln -s "$root" "$prefix/other/opt/mole"
+	run "$prefix/other/opt/mole/bin/mole" --version
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	[[ "$output" == *"Install: Manual"* ]] || return 1
 }

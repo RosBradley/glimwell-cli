@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"encoding/gob"
@@ -17,9 +18,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"golang.org/x/sys/unix"
 )
 
 // cacheSchemaVersion is bumped whenever directory-size semantics change so
@@ -36,23 +39,32 @@ import (
 // v10: shortened directory listings must refresh before they are browsed.
 // v11: the overview leaves CloudStorage out of the User Library total.
 // v12: traversal stops at mount points, so v11 totals can include mounted volumes.
-const cacheSchemaVersion = 12
+// v13: the Home and old-Downloads overview totals stop at mount points too.
+// v14: Home totals deduplicate hardlinks across immediate children.
+// v15: directory entries containing shared file identities are not reused.
+// v16: full Home and ~/Library browse totals no longer populate overview caches.
+// v17: folded directories include their file counts in TotalFiles.
+// v18: other overview rows also keep filtered sizes separate from full browses.
+// v19: full Home scans use directory results instead of size-only overview snapshots.
+const cacheSchemaVersion = 19
 
 type overviewSizeSnapshot struct {
 	Size          int64     `json:"size"`
 	Partial       bool      `json:"partial,omitempty"`
+	Filtered      bool      `json:"filtered,omitempty"`
 	Updated       time.Time `json:"updated"`
 	SchemaVersion int       `json:"schema_version"`
 }
 
 var (
-	overviewSnapshotMu     sync.Mutex
-	overviewSnapshotCache  map[string]overviewSizeSnapshot
-	overviewSnapshotLoaded bool
+	overviewSnapshotMu    sync.Mutex
+	overviewSnapshotCache map[string]overviewSizeSnapshot
+	overviewSnapshotFile  os.FileInfo
 )
 
 func snapshotFromModel(m model) historyEntry {
 	return historyEntry{
+		directory:     m.cache[m.path].directory,
 		Path:          m.path,
 		State:         m.scanState,
 		Entries:       slices.Clone(m.entries),
@@ -80,6 +92,7 @@ func filterNonEmptyEntries(entries []dirEntry) []dirEntry {
 
 func historyEntryFromScanResult(path string, result scanResult, previous historyEntry, needsRefresh bool) historyEntry {
 	entry := historyEntry{
+		directory:     result.directory,
 		Path:          path,
 		State:         result.State,
 		Entries:       slices.Clone(result.Entries),
@@ -97,34 +110,48 @@ func historyEntryFromScanResult(path string, result scanResult, previous history
 }
 
 func ensureOverviewSnapshotCacheLocked() error {
-	if overviewSnapshotLoaded {
-		return nil
-	}
 	storePath, err := getOverviewSizeStorePath()
 	if err != nil {
 		return err
 	}
-	data, err := os.ReadFile(storePath)
+	return refreshOverviewSnapshotCacheLocked(storePath)
+}
+
+// Atomic replacement gives each published file a new identity. Reuse the
+// decoded map until another writer updates the file.
+func refreshOverviewSnapshotCacheLocked(storePath string) error {
+	info, err := os.Stat(storePath)
+	if errors.Is(err, os.ErrNotExist) {
+		overviewSnapshotCache = make(map[string]overviewSizeSnapshot)
+		overviewSnapshotFile = nil
+		return nil
+	}
 	if err != nil {
-		if os.IsNotExist(err) {
-			overviewSnapshotCache = make(map[string]overviewSizeSnapshot)
-			overviewSnapshotLoaded = true
-			return nil
-		}
 		return err
 	}
-	if len(data) == 0 {
-		overviewSnapshotCache = make(map[string]overviewSizeSnapshot)
-		overviewSnapshotLoaded = true
+	if old := overviewSnapshotFile; old != nil && os.SameFile(old, info) &&
+		old.ModTime().Equal(info.ModTime()) && old.Size() == info.Size() {
 		return nil
+	}
+
+	file, err := os.Open(storePath)
+	if err != nil {
+		return err
+	}
+	defer file.Close() //nolint:errcheck
+	info, err = file.Stat()
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return err
 	}
 	var snapshots map[string]overviewSizeSnapshot
 	if err := json.Unmarshal(data, &snapshots); err != nil || snapshots == nil {
-		backupPath := storePath + ".corrupt"
-		_ = os.Rename(storePath, backupPath)
-		overviewSnapshotCache = make(map[string]overviewSizeSnapshot)
-		overviewSnapshotLoaded = true
-		return nil
+		// A cache miss is safe. Readers never rename the file, since a writer
+		// may have already replaced the bad data with a valid snapshot.
+		snapshots = make(map[string]overviewSizeSnapshot)
 	}
 	// Drop what the loader would refuse anyway. Snapshots were only ever added,
 	// so without this every directory ever browsed stayed in the file forever,
@@ -136,7 +163,7 @@ func ensureOverviewSnapshotCacheLocked() error {
 		}
 	}
 	overviewSnapshotCache = snapshots
-	overviewSnapshotLoaded = true
+	overviewSnapshotFile = info
 	return nil
 }
 
@@ -163,9 +190,11 @@ func loadStoredOverviewSize(path string) (int64, error) {
 }
 
 func loadStoredOverviewMeasurement(path string) (int64, scanState, error) {
+
 	if path == "" {
 		return 0, scanComplete, fmt.Errorf("empty path")
 	}
+	path = filepath.Clean(path)
 	overviewSnapshotMu.Lock()
 	defer overviewSnapshotMu.Unlock()
 	if err := ensureOverviewSnapshotCacheLocked(); err != nil {
@@ -193,33 +222,37 @@ func storeOverviewSize(path string, size int64) error {
 // storeOverviewMeasurement records a size; partial marks one that is missing
 // only folders the terminal is not allowed to read.
 func storeOverviewMeasurement(path string, size int64, partial bool) error {
+	return storeOverviewSnapshot(path, size, partial, false)
+}
+
+// storeOverviewSnapshot records an overview size together with whether overview
+// exclusion rules (such as skipping ~/Library for Home or CloudStorage/Mobile
+// Documents for ~/Library) applied when measuring it.
+func storeOverviewSnapshot(path string, size int64, partial, filtered bool) error {
 	if path == "" || size <= 0 {
 		return fmt.Errorf("invalid overview size")
 	}
-	overviewSnapshotMu.Lock()
-	defer overviewSnapshotMu.Unlock()
-	if err := ensureOverviewSnapshotCacheLocked(); err != nil {
-		return err
-	}
-	if overviewSnapshotCache == nil {
-		overviewSnapshotCache = make(map[string]overviewSizeSnapshot)
-	}
-	// Re-measuring a directory usually returns the size already on record, and
-	// every save re-serializes and rewrites the entire store. Skip the write
-	// while the recorded value still stands; the timestamp is only refreshed
-	// often enough to keep a live entry from aging out.
-	if existing, ok := overviewSnapshotCache[path]; ok && existing.Size == size && existing.Partial == partial &&
-		stampWithin(time.Now(), existing.Updated, overviewCacheTTL/overviewRefreshDivisor) {
-		return nil
-	}
-	overviewSnapshotCache[path] = overviewSizeSnapshot{
-		Size:          size,
-		Partial:       partial,
-		Updated:       time.Now(),
-		SchemaVersion: cacheSchemaVersion,
-	}
-	evictOverviewSnapshotsLocked()
-	return persistOverviewSnapshotLocked()
+	path = filepath.Clean(path)
+	return updateOverviewSnapshots(func() bool {
+		// Re-measuring a directory usually returns the size already on record, and
+		// every save re-serializes and rewrites the entire store. Skip the write
+		// while the recorded value still stands; the timestamp is only refreshed
+		// often enough to keep a live entry from aging out.
+		if existing, ok := overviewSnapshotCache[path]; ok && existing.Size == size && existing.Partial == partial &&
+			existing.Filtered == filtered &&
+			stampWithin(time.Now(), existing.Updated, overviewCacheTTL/overviewRefreshDivisor) {
+			return false
+		}
+		overviewSnapshotCache[path] = overviewSizeSnapshot{
+			Size:          size,
+			Partial:       partial,
+			Filtered:      filtered,
+			Updated:       time.Now(),
+			SchemaVersion: cacheSchemaVersion,
+		}
+		evictOverviewSnapshotsLocked()
+		return true
+	})
 }
 
 // evictOverviewSnapshotsLocked keeps the store bounded by dropping the oldest
@@ -244,11 +277,38 @@ func evictOverviewSnapshotsLocked() {
 	}
 }
 
-func persistOverviewSnapshotLocked() error {
+// Use a separate lock file so atomic replacement of the snapshot cannot
+// change the inode that writers lock. Hold it only for the read/edit/write
+// transaction; directory scans never run while it is held.
+func updateOverviewSnapshots(update func() bool) error {
 	storePath, err := getOverviewSizeStorePath()
 	if err != nil {
 		return err
 	}
+	lock, err := os.OpenFile(storePath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close() //nolint:errcheck
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		return err
+	}
+	// Wait for other processes without blocking reads of the last complete
+	// snapshot. The in-process mutex still protects all edits and publication.
+	overviewSnapshotMu.Lock()
+	defer overviewSnapshotMu.Unlock()
+	if err := refreshOverviewSnapshotCacheLocked(storePath); err != nil {
+		return err
+	}
+	if !update() {
+		return nil
+	}
+	// The in-memory map changed even if saving fails. Reload on the next use.
+	overviewSnapshotFile = nil
+	return persistOverviewSnapshotLocked(storePath)
+}
+
+func persistOverviewSnapshotLocked(storePath string) error {
 	// No indentation: nothing reads this by eye, and the padding was a third of
 	// a file rewritten on every save.
 	data, err := json.Marshal(overviewSnapshotCache)
@@ -285,16 +345,52 @@ func persistOverviewSnapshotLocked() error {
 	return nil
 }
 
+// overviewUsesFilteredMeasurement reports whether path's overview measurement
+// intentionally excludes subtrees that a full directory browse includes:
+// Home excludes ~/Library, and ~/Library excludes cloud provider trees
+// (Mobile Documents, CloudStorage). Full-browse results must not overwrite
+// overview caches for these paths, and overview loads must not fall back to
+// full-browse .cache entries.
+func overviewUsesFilteredMeasurement(path string) bool {
+	if path == "" {
+		return false
+	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		return false
+	}
+	cleanHome := filepath.Clean(home)
+	cleanPath := filepath.Clean(path)
+	return cleanPath == cleanHome || cleanPath == filepath.Join(cleanHome, "Library")
+}
+
+func (r scanResult) canPopulateOverviewSize(path string) bool {
+	return r.State == scanComplete && r.TotalSize > 0 && !r.hasOverviewIgnoredDirs &&
+		!overviewUsesFilteredMeasurement(path) && !isOldDownloadsOverviewPath(path)
+}
+
 func loadOverviewCachedMeasurement(path string) (int64, scanState, error) {
 	if path == "" {
 		return 0, scanComplete, fmt.Errorf("empty path")
 	}
+	// Both cache tiers store the whole folder. Old Downloads needs an age-filtered scan.
+	if isOldDownloadsOverviewPath(path) {
+		return 0, scanComplete, os.ErrNotExist
+	}
 	if snapshot, state, err := loadStoredOverviewMeasurement(path); err == nil {
 		return snapshot, state, nil
+	}
+	// Home excludes ~/Library and ~/Library excludes cloud provider trees in
+	// overview mode, so never fall back to a full-browse .cache snapshot.
+	if overviewUsesFilteredMeasurement(path) {
+		return 0, scanComplete, os.ErrNotExist
 	}
 	cacheEntry, err := loadCacheFromDisk(path)
 	if err != nil {
 		return 0, scanComplete, err
+	}
+	if cacheEntry.HasOverviewIgnoredDirs {
+		return 0, scanComplete, os.ErrNotExist
 	}
 	_ = storeOverviewMeasurement(path, cacheEntry.TotalSize, cacheEntry.State != scanComplete)
 	return cacheEntry.TotalSize, cacheEntry.State, nil
@@ -619,20 +715,70 @@ func loadRawCacheFromDisk(path string) (*cacheEntry, error) {
 	return &entry, nil
 }
 
-func loadCacheFromDisk(path string) (*cacheEntry, error) {
-	entry, err := loadRawCacheFromDisk(path)
-	if err != nil {
-		return nil, err
-	}
+// directoryVersion binds directory listings to a filesystem object and mtime.
+type directoryIdentity struct {
+	Device uint64
+	Inode  uint64
+}
 
+type directoryVersion struct {
+	directoryIdentity
+	ModTime time.Time
+}
+
+func readDirectoryVersion(path string) (directoryVersion, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		// The directory is gone, so nothing will ever refresh or reuse this
-		// entry. Churn-heavy trees (node_modules, simulator data) otherwise
-		// leave one orphan per directory behind for a full TTL.
+		return directoryVersion{}, err
+	}
+	if !info.IsDir() {
+		// The same error the listing itself reports, so a file path is named as the cause.
+		return directoryVersion{}, &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Ino == 0 {
+		return directoryVersion{}, fmt.Errorf("directory identity unavailable")
+	}
+	return directoryVersion{directoryIdentity: directoryIdentity{Device: uint64(stat.Dev), Inode: uint64(stat.Ino)}, ModTime: info.ModTime()}, nil
+}
+
+func (v directoryVersion) sameDirectory(other directoryVersion) bool {
+	return v.Inode != 0 && v.directoryIdentity == other.directoryIdentity
+}
+
+func (v directoryVersion) matches(other directoryVersion) bool {
+	return v.sameDirectory(other) && v.ModTime.Equal(other.ModTime)
+}
+
+func (v directoryVersion) changed(path string) bool {
+	if v.Inode == 0 {
+		return false
+	}
+	current, err := readDirectoryVersion(path)
+	return err != nil || !v.matches(current)
+}
+
+func loadDirectoryCache(path string) (*cacheEntry, directoryVersion, error) {
+	entry, err := loadRawCacheFromDisk(path)
+	if err != nil {
+		return nil, directoryVersion{}, err
+	}
+	current, err := readDirectoryVersion(path)
+	if err != nil {
 		if os.IsNotExist(err) {
 			removeCacheEntry(path)
 		}
+		return nil, directoryVersion{}, err
+	}
+	if entry.DirectoryID != current.directoryIdentity {
+		return nil, directoryVersion{}, fmt.Errorf("cache expired: directory identity changed")
+	}
+	return entry, current, nil
+}
+
+func loadCacheFromDisk(path string) (*cacheEntry, error) {
+	entry, current, err := loadDirectoryCache(path)
+	if err != nil {
 		return nil, err
 	}
 
@@ -649,7 +795,7 @@ func loadCacheFromDisk(path string) (*cacheEntry, error) {
 	// recent the scan. The TUI still paints it at once through
 	// loadStaleCacheFromDisk and refreshes behind it, and the rescan reuses the
 	// unchanged subtrees below, so refusing costs one level, not a full scan.
-	if info.ModTime().After(entry.ModTime) {
+	if !entry.ModTime.Equal(current.ModTime) {
 		return nil, fmt.Errorf("cache expired: directory modified")
 	}
 
@@ -659,15 +805,8 @@ func loadCacheFromDisk(path string) (*cacheEntry, error) {
 // loadStaleCacheFromDisk loads cache without strict freshness checks.
 // It is used for fast first paint before triggering a background refresh.
 func loadStaleCacheFromDisk(path string) (*cacheEntry, error) {
-	entry, err := loadRawCacheFromDisk(path)
+	entry, _, err := loadDirectoryCache(path)
 	if err != nil {
-		return nil, err
-	}
-
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			removeCacheEntry(path)
-		}
 		return nil, err
 	}
 
@@ -680,8 +819,14 @@ func loadStaleCacheFromDisk(path string) (*cacheEntry, error) {
 	return entry, nil
 }
 
+var cacheEncodeBufPool = sync.Pool{
+	New: func() any {
+		return new(bytes.Buffer)
+	},
+}
+
 func saveCacheToDiskWithOptions(publication *scanPublication, path string, result scanResult, needsRefresh bool) error {
-	if !result.persistable() {
+	if result.hasSharedFiles || !result.persistable() {
 		return nil
 	}
 	if err := publication.ctx.Err(); err != nil {
@@ -692,9 +837,12 @@ func saveCacheToDiskWithOptions(publication *scanPublication, path string, resul
 		return err
 	}
 
-	info, err := os.Stat(path)
+	current, err := readDirectoryVersion(path)
 	if err != nil {
 		return err
+	}
+	if result.directory.Inode != 0 && !result.directory.matches(current) {
+		return fmt.Errorf("directory changed during scan")
 	}
 
 	// Recursive measurements and disk snapshots stay bounded. A shortened
@@ -706,15 +854,24 @@ func saveCacheToDiskWithOptions(publication *scanPublication, path string, resul
 		needsRefresh = true
 	}
 	entry := cacheEntry{
-		State:         result.State,
-		Entries:       entries,
-		LargeFiles:    result.LargeFiles,
-		TotalSize:     result.TotalSize,
-		TotalFiles:    result.TotalFiles,
-		ModTime:       info.ModTime(),
-		ScanTime:      time.Now(),
-		NeedsRefresh:  needsRefresh,
-		SchemaVersion: cacheSchemaVersion,
+		State:                  result.State,
+		Entries:                entries,
+		LargeFiles:             result.LargeFiles,
+		TotalSize:              result.TotalSize,
+		TotalFiles:             result.TotalFiles,
+		DirectoryID:            current.directoryIdentity,
+		ModTime:                current.ModTime,
+		ScanTime:               time.Now(),
+		NeedsRefresh:           needsRefresh,
+		HasOverviewIgnoredDirs: result.hasOverviewIgnoredDirs,
+		SchemaVersion:          cacheSchemaVersion,
+	}
+
+	buf := cacheEncodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer cacheEncodeBufPool.Put(buf)
+	if err := gob.NewEncoder(buf).Encode(entry); err != nil {
+		return err
 	}
 
 	// Written through a temp file so a kill mid-encode cannot leave a truncated
@@ -730,7 +887,7 @@ func saveCacheToDiskWithOptions(publication *scanPublication, path string, resul
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := gob.NewEncoder(tmp).Encode(entry); err != nil {
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		tmp.Close() //nolint:errcheck
 		_ = os.Remove(tmpPath)
 		return err
@@ -758,10 +915,9 @@ func removeCacheEntryForScan(publication *scanPublication, path string) error {
 
 // peekCacheTotalFiles reads the total file count from cache, ignoring
 // expiration, for initial scan progress estimates. It shares
-// loadRawCacheFromDisk so a schema-stale or corrupt entry is rejected and
-// cleaned up here too rather than feeding an estimate no scan would accept.
+// the directory identity check so a replaced path cannot supply an estimate.
 func peekCacheTotalFiles(path string) (int64, error) {
-	entry, err := loadRawCacheFromDisk(path)
+	entry, _, err := loadDirectoryCache(path)
 	if err != nil {
 		return 0, err
 	}
@@ -820,27 +976,20 @@ func removeOverviewSnapshots(paths ...string) {
 	if len(paths) == 0 {
 		return
 	}
-	overviewSnapshotMu.Lock()
-	defer overviewSnapshotMu.Unlock()
-	if err := ensureOverviewSnapshotCacheLocked(); err != nil {
-		return
-	}
-	if overviewSnapshotCache == nil {
-		return
-	}
-	removed := false
-	for _, path := range paths {
-		if path == "" {
-			continue
+	_ = updateOverviewSnapshots(func() bool {
+		removed := false
+		for _, path := range paths {
+			if path == "" {
+				continue
+			}
+			cleanPath := filepath.Clean(path)
+			if _, ok := overviewSnapshotCache[cleanPath]; ok {
+				delete(overviewSnapshotCache, cleanPath)
+				removed = true
+			}
 		}
-		if _, ok := overviewSnapshotCache[path]; ok {
-			delete(overviewSnapshotCache, path)
-			removed = true
-		}
-	}
-	if removed {
-		_ = persistOverviewSnapshotLocked()
-	}
+		return removed
+	})
 }
 
 // Register background writers before starting them. Workers receive a separate
@@ -848,6 +997,9 @@ func removeOverviewSnapshots(paths ...string) {
 func (m *model) startOverviewPrefetch(ctx context.Context) {
 	jobs := make(map[string]*scanPublication)
 	for _, entry := range createOverviewEntries() {
+		if isOldDownloadsOverviewPath(entry.Path) {
+			continue
+		}
 		if size, err := loadStoredOverviewSize(entry.Path); err == nil && size > 0 {
 			continue
 		}

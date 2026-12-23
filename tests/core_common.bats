@@ -518,6 +518,47 @@ PY
     [ "$status" -eq 0 ]
 }
 
+@test "mole_path_identity assigns the same identity it prints for aliases and missing paths" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir=$(mktemp -d "$HOME/identity.XXXXXX")
+file="$dir/file"
+touch "$file"
+ln "$file" "$dir/hard"
+ln -s "$file" "$dir/link"
+ln -s "$dir/missing" "$dir/dangling"
+id=$(mole_path_identity "$file")
+[[ "$id" == inode:* ]] || exit 1
+for path in "$file" "$dir/hard" "$dir/link"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$id" ]] || exit 1
+done
+for path in "$dir/dangling" "$dir/" "$dir/"$'missing\nname' "$dir/absent"; do
+    actual=""
+    mole_path_identity "$path" actual
+    [[ "$actual" == "$(mole_path_identity "$path")" ]] || exit 1
+done
+[[ "$actual" == "path:$dir/absent" ]] || exit 1
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
+@test "the cache scope can be read in the caller without changing the ownership decision" {
+    run /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+dir="$HOME/Library/Containers/com.example.app/Data"
+scope=""
+_mole_user_cache_scope "$dir/Library/Caches/image" scope
+[[ "$scope" == 'com.example.app|container' ]] || exit 1
+[[ "$(_mole_user_cache_scope "$dir/Library/Caches/image")" == "$scope" ]] || exit 1
+if _mole_user_cache_scope "$dir/tmp/image" scope; then exit 1; fi
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+}
+
 @test "mole_ascii_lowercase matches LC_ALL=C tr byte for byte" {
     run /bin/bash --noprofile --norc << 'EOF'
 source "$PROJECT_ROOT/lib/core/common.sh"
@@ -715,13 +756,24 @@ EOF
     [ "${color_lines[0]}" = $'\033[0;31m1.00GB\033[0m' ]
     [ "${color_lines[1]}" = $'\033[0;33m5.0MB\033[0m' ]
     [ "${color_lines[2]}" = $'\033[0;32m180KB\033[0m' ]
-    [ "${color_lines[3]}" = $'\033[0;38;5;244m0B\033[0m' ] || return 1
+    [ "${color_lines[3]}" = $'\033[0;2m0B\033[0m' ] || return 1
     # A lower-bound total keeps its unit's color.
     [ "${color_lines[4]}" = $'\033[0;31m3.27GB+\033[0m' ]
 }
 
 @test "muted text avoids theme-defined ANSI bright black" {
 	run grep -R -I -nF '0;90m' \
+        "$PROJECT_ROOT/lib" \
+        "$PROJECT_ROOT/bin" \
+        "$PROJECT_ROOT/mole" \
+        "$PROJECT_ROOT/cmd/analyze"
+
+    [ "$status" -eq 1 ]
+    [ -z "$output" ]
+}
+
+@test "muted text uses ANSI faint instead of a fixed 256-color gray" {
+	run grep -R -I -nF '38;5;244' \
         "$PROJECT_ROOT/lib" \
         "$PROJECT_ROOT/bin" \
         "$PROJECT_ROOT/mole" \
@@ -1351,10 +1403,105 @@ EOF
     [ "$output" = $'-n\n-e' ]
 }
 
+@test "truncate_middle_by_display_width keeps the head and the distinguishing tail" {
+    run /bin/bash --noprofile --norc -c '
+        source "$1/lib/core/common.sh"
+        printf "%s|" "$(truncate_middle_by_display_width short 10)" \
+            "$(truncate_middle_by_display_width com.microsoft.VSCode.ShipIt 16)" \
+            "$(LC_ALL=C truncate_middle_by_display_width 微信开发者工具缓存目录 9)"
+    ' _ "$PROJECT_ROOT"
+    [ "$status" -eq 0 ]
+    [ "$output" = "short|com.m…ode.ShipIt|微…存目录|" ]
+}
+
 @test "truncate_by_display_width counts ASCII as one column (#1918)" {
     run /bin/bash -c "export MOLE_BASE_LOADED=1; source '$PROJECT_ROOT/lib/core/ui.sh'; truncate_by_display_width 'abcdefghijklmnop' 10; truncate_by_display_width '中文abcdefghij' 10"
     [ "$status" -eq 0 ]
     [ "$output" = $'abcdefg...\n中文abc...' ]
+}
+
+# Expected widths come from charmbracelet/x/ansi StringWidth, the width the Go
+# TUIs use, so shell and Go menus line up. Each name is written as printf byte
+# escapes because /bin/bash 3.2 does not decode $'\u...'.
+@test "get_display_width matches the Go width table" {
+    cat > "$BATS_TEST_TMPDIR/widths" << 'EOF'
+6|Safari
+8|WhatsApp
+8|\xe2\x80\x8eWhatsApp
+6|\xe2\x80\x8f\xd9\x88\xd8\xa7\xd8\xaa\xd8\xb3\xd8\xa7\xd8\xa8
+4|Caf\xc3\xa9
+10|Cafe\xcc\x81 Cre\xcc\x80me
+4|\xe5\xbe\xae\xe4\xbf\xa1
+10|\xe7\xbd\x91\xe6\x98\x93\xe4\xba\x91\xe9\x9f\xb3\xe4\xb9\x90
+9|\xea\xb0\x80\xec\xa1\xb1 Talk
+6|\xe3\x82\xa2\xe3\x83\x97\xe3\x83\xaa
+3|\xef\xbd\xb1\xef\xbe\x8c\xef\xbe\x9f\xef\xbe\x98
+5|Wait\xe2\x80\xa6
+5|A \xe2\x86\x92 B
+12|\xc3\x85ngstr\xc3\xb6m Pro
+7|\xe2\x9d\xa4\xef\xb8\x8f Love
+6|\xe2\x9d\xa4 Love
+8|\xf0\x9f\x98\x80 Smile
+9|\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 Family
+2|\xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd
+7|\xf0\x9f\x87\xa8\xf0\x9f\x87\xb3 Flag
+8|\xe2\x98\x81\xef\xb8\x8f Cloud
+7|\xe2\x9a\xa1 Bolt
+6|\xe2\x98\x85 Star
+6|\xc2\xbd Half
+6|\xef\xbc\xa1\xef\xbc\xa2\xef\xbc\xa3
+7|\xe3\x80\x80Space
+2|Z\xe2\x80\x8bW
+3|\xef\xbb\xbfBOM
+12|na\xc3\xafve r\xc3\xa9sum\xc3\xa9
+5|\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7
+4|\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d
+4|\xe0\xb8\xaa\xe0\xb8\xa7\xe0\xb8\xb1\xe0\xb8\xaa\xe0\xb8\x94\xe0\xb8\xb5
+16|\xe4\xb8\xad\xe6\x96\x87 Mixed ASCII
+8|\xf0\xa0\x80\x80 Ext B
+4|\xe4\xb8\xad\xe2\x80\x8d\xe6\x96\x87
+2|\xc3\xa9\xe2\x80\x8d\xc3\xa9
+1|\xe2\x80\x8d\xc3\xa9
+2|\xf0\x9f\x8f\xbd
+9|\xf0\x9f\x96\xa5 Desktop
+2|x\xc2\xadx
+1|\xf0\x9f\x8f\xb3
+8|\xf0\x9f\x8f\xb3\xef\xb8\x8f\xe2\x80\x8d\xf0\x9f\x8c\x88 Pride
+2|\xf0\x9f\x91\xa9\xe2\x80\x8d\xe2\x9d\xa4\xef\xb8\x8f\xe2\x80\x8d\xf0\x9f\x91\xa8
+4|\xf0\x9f\x87\xa8\xf0\x9f\x87\xb3\xf0\x9f\x87\xba\xf0\x9f\x87\xb8
+2|\xf0\x9f\x87\xa8
+1|\xd7\xa9\xd7\x81
+1|\xd9\x84\xd9\xb0
+1|a\xf0\x9f\x8f\xbd
+4|\xe3\x82\xa2\xe2\x80\x8d\xe3\x82\xa2
+EOF
+    run /bin/bash --noprofile --norc -c '
+        set -euo pipefail
+        export MOLE_BASE_LOADED=1
+        source "$1/lib/core/ui.sh"
+        while IFS="|" read -r want escaped; do
+            printf -v name "%b" "$escaped"
+            for loc in C en_US.UTF-8; do
+                got=$(LC_ALL=$loc get_display_width "$name")
+                [[ "$got" == "$want" ]] || echo "MISMATCH $loc want=$want got=$got $escaped"
+            done
+        done < "$2"
+        echo done
+    ' _ "$PROJECT_ROOT" "$BATS_TEST_TMPDIR/widths"
+    [ "$status" -eq 0 ]
+    [ "$output" = "done" ]
+}
+
+@test "mole_terminal_safe_text drops invisible marks and keeps ZWJ" {
+    run /bin/bash --noprofile --norc -c '
+        source "$1/lib/core/log.sh"
+        printf "%s|" "$(mole_terminal_safe_text $'"'"'\xe2\x80\x8eWhatsApp'"'"')" \
+            "$(mole_terminal_safe_text $'"'"'\xe2\x80\x8f\xe2\x80\x8f'"'"')"
+        mixed=$(mole_terminal_safe_text $'"'"'a\xe2\x80\x8db\ttab'"'"')
+        [[ "$mixed" == $'"'"'a\xe2\x80\x8db tab'"'"' ]] && echo zwj-kept
+    ' _ "$PROJECT_ROOT"
+    [ "$status" -eq 0 ]
+    [ "$output" = "WhatsApp|"$'\xe2\x80\x8f\xe2\x80\x8f'"|zwj-kept" ]
 }
 
 @test "read_key respects MOLE_READ_KEY_FORCE_CHAR" {
@@ -1365,6 +1512,20 @@ EOF
 @test "read_key keeps Ctrl-C as quit when forcing printable characters" {
     run /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\003' | read_key"
     [ "$output" = "QUIT" ]
+}
+
+@test "read_key passes UTF-8 high bytes as CHAR under LC_ALL=C while rejecting control bytes" {
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\303\\251' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'CHAR:\xc3' ]
+
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\001' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = "OTHER" ]
+
+    run env LC_ALL=C LANG=C /bin/bash -c "export MOLE_BASE_LOADED=1; export MOLE_READ_KEY_FORCE_CHAR=1; source '$PROJECT_ROOT/lib/core/ui.sh'; printf '\\t' | read_key"
+    [ "$status" -eq 0 ]
+    [ "$output" = "OTHER" ]
 }
 
 @test "ensure_sudo_session returns 1 and sets MOLE_SUDO_ESTABLISHED=false in test mode" {
@@ -1504,6 +1665,27 @@ assert b'\r\x1b[2KError:' in raw, raw
 assert b'AFTER:14:\n' in raw, raw
 assert b'Cleaning fixture...' not in raw.split(b'Error:', 1)[1], raw
 PY
+}
+
+@test "loading Mole turns off an inherited noclobber so scratch rewrites succeed" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+[[ $- == *C* ]] || { echo "fixture did not inherit noclobber"; exit 1; }
+source "$PROJECT_ROOT/lib/core/base.sh"
+tmp=$(mktemp "$HOME/noclobber.XXXXXX")
+printf 'rewritten\n' > "$tmp"
+cat "$tmp"
+rm -f "$tmp" # SAFE: mktemp file created above
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == "rewritten" ]]
+}
+
+@test "install.sh turns off an inherited noclobber before it writes anything" {
+    # install.sh runs without sourcing base.sh, so it carries its own `set +C`
+    # at top level, before the first function or command that writes a file.
+    run awk '/^set \+C$/ && !first_code { found = 1 } /^[a-z_]+\(\) *\{|^[a-z_]+=|^if |^for / { first_code = 1 } END { exit found ? 0 : 1 }' "$PROJECT_ROOT/install.sh"
+    [ "$status" -eq 0 ]
 }
 
 @test "loading Mole appends /usr/sbin and /sbin to a PATH without them" {
@@ -1704,4 +1886,57 @@ PROBE
         run grep -nE '^[^#]*\$\{[a-z_]+//\\\\"/' "$PROJECT_ROOT/$f"
         [ "$status" -ne 0 ]
     done
+}
+
+@test "mole_tilde_path abbreviates HOME only at a path boundary" {
+    run /bin/bash --noprofile --norc -c '
+        source "$1/lib/core/base.sh"
+        HOME=/Users/test
+        printf "%s|" "$(mole_tilde_path /Users/test)" "$(mole_tilde_path "/Users/test/a b")" \
+            "$(mole_tilde_path /Users/tester/x)" "$(mole_tilde_path /opt/Users/test)" "$(mole_tilde_path "")"
+        HOME=/Users/test/
+        printf "%s|" "$(mole_tilde_path /Users/test)" "$(mole_tilde_path /Users/test/x)"
+        HOME=""
+        printf "%s|" "$(mole_tilde_path /Applications/Foo.app)" "$(mole_tilde_path "")"
+        HOME=/
+        printf "%s|" "$(mole_tilde_path /Applications/Foo.app)"
+    ' _ "$PROJECT_ROOT"
+    [ "$status" -eq 0 ]
+    [ "$output" = '~|~/a b|/Users/tester/x|/opt/Users/test||~|~/x|/Applications/Foo.app||/Applications/Foo.app|' ]
+}
+
+@test "HOME is shown as ~ through mole_tilde_path, never a string-prefix patsub" {
+    # ${path/#$HOME/~} cuts a sibling such as /Users/tester to ~er, and bash 5.3+
+    # tilde-expands the literal ~ so the replacement does nothing at all.
+    run grep -rnE '^[^#]*/#\$\{?HOME\}?/' "$PROJECT_ROOT/mole" "$PROJECT_ROOT/bin" "$PROJECT_ROOT/lib"
+    [ "$status" -eq 1 ]
+    run grep -rcE '^[^#]*mole_tilde_path "' "$PROJECT_ROOT/bin" "$PROJECT_ROOT/lib"
+    local total=0 count
+    while IFS=: read -r _ count; do total=$((total + count)); done <<< "$output"
+    [ "$total" -ge 20 ]
+}
+
+@test "update_inline_spinner_message skips identical message and stop_inline_spinner clears quickly" {
+    if ! /usr/bin/script -q /dev/null /usr/bin/true < /dev/null > /dev/null 2>&1; then
+        skip "script cannot allocate a TTY in this environment"
+    fi
+    local trace="$BATS_TEST_TMPDIR/spinner-mktemp.trace"
+    : > "$trace"
+    # shellcheck disable=SC2016  # inner bash expands these from its environment
+    PROJECT_ROOT="$PROJECT_ROOT" HOME="$HOME" TERM=xterm-256color COLUMNS=80 TRACE="$trace" \
+        /usr/bin/script -q /dev/null /bin/bash --noprofile --norc -c '
+            source "$PROJECT_ROOT/lib/core/common.sh"
+            mktemp() { echo call >> "$TRACE"; command mktemp "$@"; }
+            start_inline_spinner "Working..."
+            before=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Working..."
+            after_same=$(wc -l < "$TRACE" | tr -d " ")
+            update_inline_spinner_message "Finishing..."
+            after_diff=$(wc -l < "$TRACE" | tr -d " ")
+            stop_inline_spinner
+            printf "COUNTS=%s:%s:%s\n" "$before" "$after_same" "$after_diff"
+        ' < /dev/null > "$BATS_TEST_TMPDIR/spinner.out" 2>&1
+    local out
+    out=$(cat "$BATS_TEST_TMPDIR/spinner.out")
+    [[ "$out" == *"COUNTS=1:1:2"* ]] || { echo "$out"; return 1; }
 }

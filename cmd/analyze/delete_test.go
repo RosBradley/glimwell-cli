@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestTrashPathWithProgress(t *testing.T) {
@@ -752,6 +754,167 @@ func TestMoveToTrashViaBinaryUsesAbsolutePathWithoutSeparator(t *testing.T) {
 	}
 	if strings.Contains(string(data), `trashBinary, "--"`) {
 		t.Error(`moveToTrashViaBinary must not pass "--" to trash(8); it trashes the target but exits non-zero`)
+	}
+}
+
+func TestAnalyzeDeleteRefusesSessionSocketFoldersInTmp(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, refused := range []string{
+		"/private/tmp/com.apple.launchd.AbC123",
+		"/private/tmp/com.apple.launchd.AbC123/Listeners",
+		"/tmp/com.apple.launchd.AbC123",
+		"/private/tmp/tmux-501",
+		"/private/tmp/tmux-501/default",
+		"/private/tmp/.X11-unix",
+		"/private/tmp/.X11-unix/X0",
+		"/private/tmp/ssh-AbCdEf1234",
+		"/private/tmp/ssh-AbCdEf1234/agent.4242",
+		"/PRIVATE/TMP/COM.APPLE.LAUNCHD.AbC123",
+	} {
+		if !isProtectedAnalyzeDeletePath(refused) {
+			t.Errorf("session socket folder not refused: %s", refused)
+		}
+	}
+	for _, allowed := range []string{
+		"/private/tmp/build-output",
+		"/private/tmp/mytmux-501",
+		"/private/tmp/notes/com.apple.launchd.AbC123",
+		"/private/tmp/.X11-unix-old",
+		"/private/tmp/tmux-3.5a",
+		"/private/tmp/ssh-keys",
+		"/private/tmp/ssh-keys-backup",
+		"/private/tmp/ssh-tutorial",
+		"/private/tmp/ssh-AbCdEf12345",
+		"/private/tmp/com.apple.launchd.",
+		"/private/var/tmp/tmux-501",
+	} {
+		if isProtectedAnalyzeDeletePath(allowed) {
+			t.Errorf("ordinary tmp item refused: %s", allowed)
+		}
+	}
+}
+
+// bindUnixSocket binds a real socket at dir/name. The bind goes through a
+// relative name, because a temp path is longer than sun_path allows.
+func bindUnixSocket(t *testing.T, dir, name string) {
+	t.Helper()
+	t.Chdir(dir)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socket: %v", err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: name}); err != nil {
+		t.Fatalf("bind %s: %v", filepath.Join(dir, name), err)
+	}
+}
+
+func TestAnalyzeDeleteRefusesAnySocketInTmpAndAFolderHoldingOne(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	tmpRoot := t.TempDir()
+	t.Setenv("TMPDIR", tmpRoot)
+
+	agentFolder := filepath.Join(tmpRoot, "ssh-AbC123")
+	plain := filepath.Join(tmpRoot, "build-output")
+	locked := filepath.Join(tmpRoot, "locked")
+	zellij := filepath.Join(tmpRoot, "zellij-501", "0.40")
+	for _, dir := range []string{agentFolder, plain, locked, zellij} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bindUnixSocket(t, agentFolder, "agent.42")
+	bindUnixSocket(t, tmpRoot, ".s.PGSQL.5432")
+	bindUnixSocket(t, zellij, "session")
+	if err := os.WriteFile(filepath.Join(plain, "a.o"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkToAgent := filepath.Join(tmpRoot, "agent-link")
+	if err := os.Symlink(agentFolder, linkToAgent); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(home, "work")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bindUnixSocket(t, outside, "app.sock")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+
+	for _, refused := range []string{
+		agentFolder,
+		filepath.Join(agentFolder, "agent.42"),
+		filepath.Join(tmpRoot, ".s.PGSQL.5432"),
+		filepath.Join(zellij, "session"),
+	} {
+		if !isProtectedAnalyzeDeletePath(refused) {
+			t.Errorf("socket or folder holding one in tmp not refused: %s", refused)
+		}
+	}
+	for _, allowed := range []string{
+		plain,
+		filepath.Join(plain, "a.o"),
+		// Only a direct child's own entries are read.
+		filepath.Join(tmpRoot, "zellij-501"),
+		// A link to a socket folder is not one, and is never followed.
+		linkToAgent,
+		// Unreadable: the listing gives no answer, the name rule still does.
+		locked,
+		// Outside tmp the type is never asked.
+		filepath.Join(outside, "app.sock"),
+	} {
+		if isProtectedAnalyzeDeletePath(allowed) {
+			t.Errorf("ordinary item refused: %s", allowed)
+		}
+	}
+}
+
+func TestAnalyzeDeleteRefusesAHandStartedAgentFolderInTMPDIR(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	userTemp := t.TempDir()
+	t.Setenv("TMPDIR", userTemp+"/")
+	if !isProtectedAnalyzeDeletePath(filepath.Join(userTemp, "ssh-AbCdEf1234", "agent.4242")) {
+		t.Error("a hand-started ssh-agent folder in TMPDIR is not refused")
+	}
+	if isProtectedAnalyzeDeletePath(filepath.Join(userTemp, "build-output")) {
+		t.Error("an ordinary item in TMPDIR is refused")
+	}
+}
+
+func TestAnalyzeDeleteIgnoresATMPDIRThatIsHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", home)
+	if isProtectedAnalyzeDeletePath(filepath.Join(home, "ssh-AbCdEf1234")) {
+		t.Error("TMPDIR set to HOME made a home folder named like an agent folder refused")
+	}
+}
+
+func TestAnalyzeDeleteKeepsWalkingPastATMPDIRInsideASocketFolder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMPDIR", "/private/tmp/tmux-501")
+	if !isProtectedAnalyzeDeletePath("/private/tmp/tmux-501/default") {
+		t.Error("a socket inside a tmux folder that is also TMPDIR is not refused")
+	}
+}
+
+func TestAnalyzeDeleteRefusesSessionSocketFoldersThroughALinkToTmp(t *testing.T) {
+	if _, err := os.Stat("/private/tmp"); err != nil {
+		t.Skip("/private/tmp is absent on this system")
+	}
+	t.Setenv("HOME", t.TempDir())
+	link := filepath.Join(t.TempDir(), "tmp-link")
+	if err := os.Symlink("/private/tmp", link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if !isProtectedAnalyzeDeletePath(filepath.Join(link, "com.apple.launchd.AbC123")) {
+		t.Error("a session socket folder reached through a link to /private/tmp is not refused")
+	}
+	if isProtectedAnalyzeDeletePath(filepath.Join(link, "build-output")) {
+		t.Error("an ordinary item reached through a link to /private/tmp is refused")
 	}
 }
 

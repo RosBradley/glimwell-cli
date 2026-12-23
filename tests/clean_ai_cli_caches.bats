@@ -158,6 +158,128 @@ EOF
     assert_output_not_contains "STILL_PRESENT:"
 }
 
+@test "clean_codex_desktop_caches previews one row across every profile and partition" {
+    run env HOME="$HOME/codex-cache-rows" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+cache_root="$HOME/Library/Caches/Codex"
+for profile in \
+    "Default" \
+    "codex-browser-app" \
+    "Default/Partitions/codex-browser-app" \
+    "Default/Partitions/codex-mcp-app-sandbox%3Ashared" \
+    "Default/Partitions/codex-mcp-app-sandbox%3Aconnection-1"; do
+    mkdir -p "$cache_root/$profile/Cache" "$cache_root/$profile/Code Cache"
+    echo data > "$cache_root/$profile/Cache/entry.bin"
+    echo data > "$cache_root/$profile/Code Cache/entry.bin"
+done
+
+source "$PROJECT_ROOT/bin/clean.sh"
+pgrep() { return 1; }
+DRY_RUN=true
+MOLE_DRY_RUN=1
+rows=$(clean_codex_desktop_caches 2>&1)
+printf 'ROWS=%s;\n' "$(printf '%s\n' "$rows" | grep -c 'Codex Desktop' || true)"
+printf 'ITEMS=%s;\n' "$(printf '%s\n' "$rows" | grep -c '10 items' || true)"
+remaining=$(find "$cache_root" -name entry.bin | wc -l | tr -d ' ')
+printf 'REMAINING=%s\n' "$remaining"
+EOF
+
+    assert_run_success
+    assert_output_contains "ROWS=1;"
+    assert_output_contains "ITEMS=1;"
+    assert_output_contains "REMAINING=10"
+}
+
+@test "clean_codex_desktop_caches cleans dynamic MCP sandbox partitions and preserves durable state" {
+    run env HOME="$HOME/codex-cache-mcp" PROJECT_ROOT="$PROJECT_ROOT" MOLE_TEST_NO_AUTH=1 /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+cache_root="$HOME/Library/Caches/Codex"
+mcp_shared="$cache_root/Default/Partitions/codex-mcp-app-sandbox%3Ashared"
+mcp_conn="$cache_root/Default/Partitions/codex-mcp-app-sandbox%3Aconnection-abc123"
+
+mkdir -p \
+    "$mcp_shared/Cache" \
+    "$mcp_shared/Code Cache" \
+    "$mcp_shared/Cookies" \
+    "$mcp_shared/Local Storage" \
+    "$mcp_shared/IndexedDB" \
+    "$mcp_conn/Cache" \
+    "$mcp_conn/Code Cache" \
+    "$mcp_conn/Local Storage"
+
+touch \
+    "$mcp_shared/Cache/data.bin" \
+    "$mcp_shared/Code Cache/code.bin" \
+    "$mcp_shared/Cookies/cookie.bin" \
+    "$mcp_shared/Local Storage/state.bin" \
+    "$mcp_shared/IndexedDB/db.bin" \
+    "$mcp_conn/Cache/conn-data.bin" \
+    "$mcp_conn/Code Cache/conn-code.bin" \
+    "$mcp_conn/Local Storage/state.bin"
+
+source "$PROJECT_ROOT/bin/clean.sh"
+pgrep() { return 1; }
+DRY_RUN=false
+MOLE_DRY_RUN=0
+clean_codex_desktop_caches
+
+for removed in \
+    "$mcp_shared/Cache/data.bin" \
+    "$mcp_shared/Code Cache/code.bin" \
+    "$mcp_conn/Cache/conn-data.bin" \
+    "$mcp_conn/Code Cache/conn-code.bin"; do
+    [[ ! -e "$removed" ]] || { echo "STILL_PRESENT:$removed"; exit 1; }
+done
+
+[[ -f "$mcp_shared/Cookies/cookie.bin" ]] || exit 1
+[[ -f "$mcp_shared/Local Storage/state.bin" ]] || exit 1
+[[ -f "$mcp_shared/IndexedDB/db.bin" ]] || exit 1
+[[ -f "$mcp_conn/Local Storage/state.bin" ]] || exit 1
+echo "MCP_PARTITIONS_CLEANED"
+EOF
+
+    assert_run_success
+    assert_output_contains "MCP_PARTITIONS_CLEANED"
+    assert_output_not_contains "STILL_PRESENT:"
+}
+
+@test "Codex dynamic MCP partition cache targets are not blocked by data protection policy" {
+    run env HOME="$HOME/codex-mcp-protection" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+cache_root="$HOME/Library/Caches/Codex"
+mcp_shared="$cache_root/Default/Partitions/codex-mcp-app-sandbox%3Ashared"
+mkdir -p "$mcp_shared/Cache" "$mcp_shared/Code Cache"
+touch "$mcp_shared/Cache/data.bin" "$mcp_shared/Code Cache/code.bin"
+
+source "$PROJECT_ROOT/lib/core/common.sh"
+for target in "$mcp_shared/Cache/data.bin" "$mcp_shared/Code Cache/code.bin"; do
+    if should_protect_path "$target"; then
+        echo "BLOCKED_PROTECTION:$target"
+        exit 1
+    fi
+    validate_path_for_deletion "$target"
+done
+# A cache entry whose name matches a protected app name stays cleanable in any
+# single partition, while a Cache folder nested deeper keeps its protection.
+for target in \
+    "$cache_root/Default/Partitions/codex-browser-app/Cache/Codex" \
+    "$mcp_shared/Cache/Codex"; do
+    if should_protect_path "$target"; then
+        echo "BLOCKED_PROTECTION:$target"
+        exit 1
+    fi
+done
+if ! should_protect_path "$mcp_shared/Local Storage/Cache/Codex"; then
+    echo "NESTED_CACHE_UNPROTECTED"
+    exit 1
+fi
+echo "MCP_TARGETS_VALIDATED"
+EOF
+
+    assert_run_success
+    assert_output_contains "MCP_TARGETS_VALIDATED"
+}
+
 @test "clean_codex_desktop_caches preserves pipe characters in physical target paths" {
     local case_home="$HOME/codex-cache|pipe-home"
     local target="$case_home/Library/Caches/Codex/Default/Cache/owned.bin"
@@ -717,6 +839,33 @@ EOF
     assert_output_contains "CODEX_CACHE_CALLED"
     assert_output_contains "CODEX_STAGING_CALLED"
     assert_output_contains "ANTIGRAVITY_CALLED"
+}
+
+@test "clean_dev_misc leaves the Figma cache to the guarded design tools row" {
+    mkdir -p "$HOME/Library/Caches/com.figma.Desktop"
+    touch "$HOME/Library/Caches/com.figma.Desktop/cache.bin"
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+safe_clean() { printf 'CLEAN:%s\n' "$@"; }
+safe_find_delete() { :; }
+clean_service_worker_cache() { :; }
+clean_codex_runtimes() { :; }
+clean_codex_desktop_staging() { :; }
+clean_codex_desktop_caches() { :; }
+note_activity() { :; }
+clean_codex_cli() { :; }
+clean_antigravity_caches() { :; }
+clean_dev_misc
+echo "DEV_MISC_DONE"
+EOF
+
+    assert_run_success
+    assert_output_contains "DEV_MISC_DONE"
+    # Developer tools run before GUI apps, so an unguarded copy here would
+    # clear the cache while Figma runs, ahead of the process check.
+    assert_output_not_contains "com.figma.Desktop"
 }
 
 @test "clean_dev_ai_agents reaps stale Claude Desktop bundled versions when active version is known" {
@@ -1917,4 +2066,34 @@ EOF
     assert_run_success
     assert_output_contains "AGENT_BROWSER_UNKNOWN_KEPT"
     assert_output_contains "agent-browser old Chrome · stopped (process state unknown)"
+}
+
+@test "versioned agent pins the exact active directory or file with trailing newlines" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+for kind in directory file; do
+    root="$HOME/$kind"
+    active="$root/"$'1.0\n\n'
+    mkdir -p "$root/0.1" "$root/2.0"
+    if [[ "$kind" == directory ]]; then
+        mkdir "$root/1.0" "$active"
+    else
+        touch "$root/1.0" "$active"
+    fi
+    touch -t 202401010000 "$active" "$root/0.1"
+    ln -s "$kind/"$'1.0\n\n' "$HOME/current-$kind"
+    _resolve_versioned_agent_active_path "$root" "$HOME/current-$kind"
+    [[ "$_MOLE_VERSIONED_AGENT_ACTIVE_PATH" == "$active" ]] || exit 1
+    _plan_versioned_agent_cleanup_targets "$root" 1 "$_MOLE_VERSIONED_AGENT_ACTIVE_PATH"
+    found=false
+    for target in "${_MOLE_VERSIONED_AGENT_RETENTION_TARGETS[@]}"; do
+        [[ "$target" != "$active" ]] || exit 1
+        if [[ "$target" == "$root/0.1" ]]; then found=true; fi
+    done
+    [[ "$found" == true ]] || exit 1
+done
+EOF
+    assert_run_success
 }

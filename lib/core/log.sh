@@ -12,7 +12,13 @@ readonly MOLE_LOG_LOADED=1
 
 # Ensure base.sh is loaded for colors and icons
 if [[ -z "${MOLE_BASE_LOADED:-}" ]]; then
-    _MOLE_CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -z "${_MOLE_CORE_DIR:-}" ]]; then
+        _mole_src="${BASH_SOURCE[0]}"
+        _mole_dir="${_mole_src%/*}"
+        [[ "$_mole_dir" == "$_mole_src" ]] && _mole_dir="."
+        _MOLE_CORE_DIR="$(cd "$_mole_dir" && pwd)"
+        unset _mole_src _mole_dir
+    fi
     # shellcheck source=lib/core/base.sh
     source "$_MOLE_CORE_DIR/base.sh"
 fi
@@ -27,11 +33,59 @@ readonly OPERATIONS_LOG_FILE="${HOME}/Library/Logs/mole/operations.log"
 readonly LOG_MAX_SIZE_DEFAULT=1048576   # 1MB
 readonly OPLOG_MAX_SIZE_DEFAULT=5242880 # 5MB
 
-# Ensure log directory and file exist with correct ownership
-ensure_user_file "$LOG_FILE"
-if [[ "${MO_NO_OPLOG:-}" != "1" ]]; then
-    ensure_user_file "$OPERATIONS_LOG_FILE"
-fi
+# Strip group/other permissions from existing regular audit log files without
+# adding owner-write bits, so an intentionally read-only 0444 log stays
+# unwritable (0400) and write failures still surface.
+_mole_restrict_audit_log_permissions() {
+    local -a targets=()
+    local path
+    for path in "$@"; do
+        if [[ -f "$path" && ! -L "$path" ]]; then
+            targets+=("$path")
+        fi
+    done
+    if [[ ${#targets[@]} -gt 0 ]]; then
+        chmod go-rwx "${targets[@]}" 2> /dev/null || true
+    fi
+}
+
+# Ensure a private user-owned audit log exists (0600 on creation) and strip
+# group/other bits on existing files without adding owner-write bits.
+_mole_ensure_private_file() {
+    local raw_path="$1"
+    [[ -n "$raw_path" ]] || return 0
+
+    local target_path="$raw_path"
+    if [[ "$target_path" == "~"* ]]; then
+        target_path="${target_path/#\~/$HOME}"
+    fi
+
+    [[ ! -L "$target_path" ]] || return 0
+
+    if [[ ! -e "$target_path" ]]; then
+        local parent_dir="."
+        if [[ "$target_path" == */* ]]; then
+            parent_dir="${target_path%/*}"
+            [[ -n "$parent_dir" ]] || parent_dir="/"
+        fi
+        ensure_user_dir "$parent_dir"
+        (
+            umask 077
+            ensure_user_file "$target_path"
+        )
+        return 0
+    fi
+
+    ensure_user_file "$target_path"
+    _mole_restrict_audit_log_permissions "$target_path"
+}
+
+# Ensure log directory and file exist with correct ownership.
+# Do not eagerly create operations.log before the first write: leaving it
+# absent after rotation prevents a concurrent startup from recreating a 0-byte
+# file that another rotating process would move over the .old archive.
+# The diagnostic log is best-effort. Audit writes report their own failures.
+ensure_user_file "$LOG_FILE" 2> /dev/null
 
 # ============================================================================
 # Log Rotation
@@ -44,7 +98,11 @@ _mole_prepare_log_append() {
     if [[ -f "$1" && -w "$1" && ${EUID:-0} -ne 0 ]]; then
         return 0
     fi
-    ensure_user_file "$1"
+    if [[ "$1" == "$OPERATIONS_LOG_FILE" ]]; then
+        _mole_ensure_private_file "$1"
+    else
+        ensure_user_file "$1"
+    fi
 }
 
 # Surface audit-log write failures once per session. operations.log and
@@ -58,14 +116,39 @@ _mole_warn_log_broken() {
     printf 'Warning: audit log unavailable (%s). Forensic trail incomplete this session.\n' "$1" >&2
 }
 
+# Append one or more pre-escaped lines to a private audit log.
+# Avoids forking a subshell on the hot path when the log already exists
+# (umask only affects file creation); falls back to a umask 077 subshell only
+# when the file does not exist yet (first write or right after rotation).
+_mole_append_private_lines() {
+    local file_path="$1"
+    shift
+
+    [[ ! -L "$file_path" ]] || return 1
+    if [[ -e "$file_path" ]]; then
+        {
+            printf '%s\n' "$@" >> "$file_path"
+        } 2> /dev/null
+    else
+        (
+            umask 077
+            printf '%s\n' "$@" >> "$file_path"
+        ) 2> /dev/null
+    fi
+}
+
 append_log_line() {
     local file_path="$1"
     local line="${2:-}"
 
     if [[ "$file_path" == "$OPERATIONS_LOG_FILE" ]]; then
+        if [[ -L "$file_path" ]]; then
+            _mole_warn_log_broken "symlink: $file_path"
+            return 0
+        fi
         _mole_escape_log_value line "$line"
         _mole_prepare_log_append "$file_path" 2> /dev/null || true
-        printf '%s\n' "$line" >> "$file_path" 2> /dev/null ||
+        _mole_append_private_lines "$file_path" "$line" ||
             _mole_warn_log_broken "write to: $file_path"
         return 0
     fi
@@ -78,6 +161,10 @@ append_log_lines() {
     shift
 
     if [[ "$file_path" == "$OPERATIONS_LOG_FILE" ]]; then
+        if [[ -L "$file_path" ]]; then
+            _mole_warn_log_broken "symlink: $file_path"
+            return 0
+        fi
         _mole_prepare_log_append "$file_path" 2> /dev/null || true
         local record
         local -a operation_records=()
@@ -85,12 +172,35 @@ append_log_lines() {
             _mole_escape_log_value record "$record"
             operation_records+=("$record")
         done
-        printf '%s\n' "${operation_records[@]+"${operation_records[@]}"}" >> "$file_path" 2> /dev/null ||
+        _mole_append_private_lines "$file_path" "${operation_records[@]+"${operation_records[@]}"}" ||
             _mole_warn_log_broken "write to: $file_path"
         return 0
     fi
     _mole_prepare_log_append "$file_path"
     printf '%s\n' "$@" >> "$file_path" 2> /dev/null || true
+}
+
+# Rotate an audit log (operations.log or deletions.log) once it exceeds
+# max_size. Skips non-writable logs, symlinks, and non-regular .old targets
+# (such as a directory or symlink at .old). Uses `mv -f` so a read-only 0400
+# .old archive never prompts on a PTY, and does not eagerly recreate a 0-byte
+# replacement file so concurrent rotations hit ENOENT instead of clobbering
+# .old; the next write creates the log at 0600.
+_mole_rotate_audit_log() {
+    local log_file="$1"
+    local max_size="$2"
+
+    if [[ -f "$log_file" && ! -L "$log_file" && -w "$log_file" && -s "$log_file" ]]; then
+        if [[ ! -L "${log_file}.old" ]] && { [[ ! -e "${log_file}.old" ]] || [[ -f "${log_file}.old" ]]; }; then
+            local size
+            size=$(get_file_size "$log_file")
+            if [[ "$size" -gt "$max_size" ]]; then
+                mv -f "$log_file" "${log_file}.old" 2> /dev/null || true
+            fi
+        fi
+    fi
+
+    _mole_restrict_audit_log_permissions "$log_file" "${log_file}.old"
 }
 
 # Rotate log file if it exceeds maximum size
@@ -100,7 +210,7 @@ rotate_log_once() {
     export MOLE_LOG_ROTATED=1
 
     local max_size="$LOG_MAX_SIZE_DEFAULT"
-    if [[ -f "$LOG_FILE" ]]; then
+    if [[ -s "$LOG_FILE" ]]; then
         local size
         size=$(get_file_size "$LOG_FILE")
         if [[ "$size" -gt "$max_size" ]]; then
@@ -111,15 +221,15 @@ rotate_log_once() {
 
     # Rotate operations log (5MB limit)
     if [[ "${MO_NO_OPLOG:-}" != "1" ]]; then
-        local oplog_max_size="$OPLOG_MAX_SIZE_DEFAULT"
-        if [[ -f "$OPERATIONS_LOG_FILE" ]]; then
-            local size
-            size=$(get_file_size "$OPERATIONS_LOG_FILE")
-            if [[ "$size" -gt "$oplog_max_size" ]]; then
-                mv "$OPERATIONS_LOG_FILE" "${OPERATIONS_LOG_FILE}.old" 2> /dev/null || true
-                ensure_user_file "$OPERATIONS_LOG_FILE"
-            fi
-        fi
+        _mole_rotate_audit_log "$OPERATIONS_LOG_FILE" "$OPLOG_MAX_SIZE_DEFAULT"
+    fi
+
+    # Rotate deletions log (5MB limit, same cap as operations.log).
+    # Never create deletions.log eagerly when it does not exist yet.
+    local deletions_log="${MOLE_DELETE_LOG:-${HOME}/Library/Logs/mole/deletions.log}"
+    if [[ -e "$deletions_log" || -e "${deletions_log}.old" ]]; then
+        _mole_rotate_audit_log "$deletions_log" "$OPLOG_MAX_SIZE_DEFAULT"
+        export _MOLE_DELETE_LOG_ROTATED_PATH="$deletions_log"
     fi
 }
 
@@ -213,12 +323,53 @@ debug_log() {
     fi
 }
 
+# Invisible format marks some app bundles put in their names: WhatsApp's
+# display name and every localized one start with U+200E (U+200F in Arabic).
+# Terminal.app draws the mark as a blank cell while get_display_width counts
+# it as zero, so the name shifts right and its row falls out of line. Zero-width space,
+# the bidi marks (Arabic letter mark included), embeddings, overrides and
+# isolates, word joiner and BOM go; ZWJ and ZWNJ stay, since emoji sequences and
+# Persian names need them. Byte escapes, because /bin/bash 3.2 leaves $'\u...'
+# as literal text.
+readonly _MOLE_INVISIBLE_MARKS=(
+    $'\xe2\x80\x8b' $'\xe2\x80\x8e' $'\xe2\x80\x8f' $'\xd8\x9c'
+    $'\xe2\x80\xaa' $'\xe2\x80\xab' $'\xe2\x80\xac' $'\xe2\x80\xad' $'\xe2\x80\xae'
+    $'\xe2\x81\xa0' $'\xe2\x81\xa6' $'\xe2\x81\xa7' $'\xe2\x81\xa8' $'\xe2\x81\xa9'
+    $'\xef\xbb\xbf'
+)
+
+# Sets the variable named by $1 to $2 without those marks, for rendering only
+# (mole_terminal_safe_text applies it to everything it returns);
+# stored names, matching and caches keep the bytes the bundle gave. A name that
+# is nothing but marks keeps them, so a row never renders empty. No subshell.
+mole_strip_invisible_marks() {
+    local _strip_value="$2" _strip_mark
+    if [[ "$_strip_value" == *[![:ascii:]]* ]]; then
+        for _strip_mark in "${_MOLE_INVISIBLE_MARKS[@]}"; do
+            _strip_value="${_strip_value//"$_strip_mark"/}"
+        done
+        [[ -n "$_strip_value" ]] || _strip_value="$2"
+    fi
+    printf -v "$1" '%s' "$_strip_value"
+}
+
+mole_terminal_safe_text_into() {
+    local _mole_mts_dest="$1"
+    local _mole_mts_val="${2:-}"
+    # Most names hold no control byte; skip the two tr processes for them.
+    if [[ "$_mole_mts_val" == *[[:cntrl:]]* ]]; then
+        _mole_mts_val=$(printf '%s' "$_mole_mts_val" |
+            LC_ALL=C tr '\r\n\t' '   ' |
+            LC_ALL=C tr '\001-\010\013\014\016-\037\177' '?') || _mole_mts_val=""
+    fi
+    mole_strip_invisible_marks _mole_mts_val "$_mole_mts_val"
+    printf -v "$_mole_mts_dest" '%s' "$_mole_mts_val"
+}
+
 mole_terminal_safe_text() {
-    local value="${1:-}"
-    value=$(printf '%s' "$value" |
-        LC_ALL=C tr '\r\n\t' '   ' |
-        LC_ALL=C tr '\001-\010\013\014\016-\037\177' '?') || value=""
-    printf '%s' "$value"
+    local _mole_mts_out=""
+    mole_terminal_safe_text_into _mole_mts_out "${1:-}"
+    printf '%s' "$_mole_mts_out"
 }
 
 # Phase-level performance timing, gated behind MO_DEBUG=1.
@@ -548,8 +699,14 @@ print_summary_block() {
 # Initialize Logging
 # ============================================================================
 
-# Perform log rotation check on module load
-rotate_log_once
+# Perform log rotation check on module load. When a child shell inherits
+# MOLE_LOG_ROTATED=1 (possibly under a new HOME), still tighten an existing
+# operations.log without duplicating the chmod run during rotate_log_once.
+if [[ -z "${MOLE_LOG_ROTATED:-}" ]]; then
+    rotate_log_once
+elif [[ "${MO_NO_OPLOG:-}" != "1" ]]; then
+    _mole_restrict_audit_log_permissions "$OPERATIONS_LOG_FILE"
+fi
 
 # If debug mode is enabled, log system info immediately
 if [[ "${MO_DEBUG:-}" == "1" ]]; then

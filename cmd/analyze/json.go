@@ -5,8 +5,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +23,7 @@ type jsonOutput struct {
 	LargeFiles []jsonFileEntry `json:"large_files,omitempty"`
 	TotalSize  int64           `json:"total_size"`
 	TotalFiles int64           `json:"total_files,omitempty"`
+	DurationMs int64           `json:"duration_ms"`
 }
 
 type jsonEntry struct {
@@ -39,33 +43,97 @@ type jsonFileEntry struct {
 	Size int64  `json:"size"`
 }
 
-func runJSONMode(path string, isOverview bool) {
-	result := performScanForJSON(path, isOverview)
+// jsonErrorOutput is the JSONL line for a target that could not be scanned in
+// a multi-path run, so one bad path does not hide the paths after it.
+type jsonErrorOutput struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
 
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(result); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to encode JSON: %v\n", err)
+// errJSONTargetsFailed reports that a multi-path run already wrote an error
+// line for each failed target; runJSONMode exits 1 without repeating them.
+var errJSONTargetsFailed = errors.New("one or more paths failed to scan")
+
+func runJSONMode(targets []string, isOverview bool) {
+	if err := writeJSONResults(os.Stdout, targets, isOverview); err != nil {
+		if !errors.Is(err, errJSONTargetsFailed) {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }
 
-func performScanForJSON(path string, isOverview bool) jsonOutput {
-	if isOverview {
-		return performOverviewScanForJSON(path)
+func writeJSONResults(w io.Writer, targets []string, isOverview bool) error {
+	encoder := json.NewEncoder(w)
+	multi := len(targets) > 1
+	if !multi {
+		encoder.SetIndent("", "  ")
 	}
-	return performDirectoryScanForJSON(path)
+	failed := false
+	for _, target := range targets {
+		var record any
+		result, err := performScanForJSONE(target, isOverview)
+		switch {
+		case err == nil:
+			record = result
+		case multi:
+			failed = true
+			record = jsonErrorOutput{Path: target, Error: err.Error()}
+		default:
+			return fmt.Errorf("failed to scan directory: %w", err)
+		}
+		if err := encoder.Encode(record); err != nil {
+			return fmt.Errorf("failed to encode JSON: %w", err)
+		}
+	}
+	if failed {
+		return errJSONTargetsFailed
+	}
+	return nil
+}
+
+func performScanForJSON(path string, isOverview bool) jsonOutput {
+	result, err := performScanForJSONE(path, isOverview)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to scan directory: %v\n", err)
+		os.Exit(1)
+	}
+	return result
+}
+
+func performScanForJSONE(path string, isOverview bool) (jsonOutput, error) {
+	start := time.Now()
+	var result jsonOutput
+	if isOverview {
+		result = performOverviewScanForJSON(path)
+	} else {
+		var err error
+		result, err = performDirectoryScanForJSONE(path)
+		if err != nil {
+			return jsonOutput{}, err
+		}
+	}
+	result.DurationMs = time.Since(start).Milliseconds()
+	return result, nil
 }
 
 func performDirectoryScanForJSON(path string) jsonOutput {
+	result, err := performDirectoryScanForJSONE(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to scan directory: %v\n", err)
+		os.Exit(1)
+	}
+	return result
+}
+
+func performDirectoryScanForJSONE(path string) (jsonOutput, error) {
 	var filesScanned, dirsScanned, bytesScanned int64
 	currentPath := &atomic.Value{}
 	currentPath.Store("")
 
 	result, err := scanPathConcurrentAllEntries(context.Background(), path, &filesScanned, &dirsScanned, &bytesScanned, currentPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to scan directory: %v\n", err)
-		os.Exit(1)
+		return jsonOutput{}, err
 	}
 
 	return jsonOutput{
@@ -76,7 +144,7 @@ func performDirectoryScanForJSON(path string) jsonOutput {
 		LargeFiles: jsonFileEntriesFromFileEntries(result.LargeFiles),
 		TotalSize:  result.TotalSize,
 		TotalFiles: result.TotalFiles,
-	}
+	}, nil
 }
 
 func performOverviewScanForJSON(path string) jsonOutput {
@@ -91,14 +159,12 @@ func performOverviewScanForJSONWithEntries(path string, insightEntries, overview
 		insightPaths[insight.Path] = true
 	}
 
-	var totalSize int64
 	entries := make([]dirEntry, 0, len(overviewEntries))
 	for _, entry := range measureOverviewEntriesForJSON(overviewEntries, insightPaths) {
 		// Match the TUI: omit scanned insight/tool entries that ended up empty.
 		if entry.Size == 0 && entry.State == scanComplete {
 			continue
 		}
-		totalSize += max(entry.Size, 0)
 		entries = append(entries, entry)
 	}
 
@@ -109,8 +175,38 @@ func performOverviewScanForJSONWithEntries(path string, insightEntries, overview
 		ScanStatus: entryScanState(entries),
 		Overview:   true,
 		Entries:    jsonEntriesFromDirEntries(entries, true, insightPaths),
-		TotalSize:  totalSize,
+		TotalSize:  overviewTotalSize(entries),
 	}
+}
+
+// The overview keeps every measured row, but a parent already accounts for
+// its children. Home's measurement explicitly excludes Library.
+func overviewTotalSize(entries []dirEntry) int64 {
+	home := os.Getenv("HOME")
+	cleanHome := ""
+	library := ""
+	if home != "" {
+		cleanHome = filepath.Clean(home)
+		library = filepath.Join(cleanHome, "Library")
+	}
+	var total int64
+	for _, entry := range entries {
+		covered := false
+		for _, parent := range entries {
+			if parent.Size <= 0 || parent.Path == entry.Path || !pathIsWithin(entry.Path, parent.Path) {
+				continue
+			}
+			if cleanHome != "" && filepath.Clean(parent.Path) == cleanHome && pathIsWithin(entry.Path, library) {
+				continue
+			}
+			covered = true
+			break
+		}
+		if !covered {
+			total += max(entry.Size, 0)
+		}
+	}
+	return total
 }
 
 func measureOverviewEntriesForJSON(overviewEntries []dirEntry, insightPaths map[string]bool) []dirEntry {

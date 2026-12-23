@@ -897,10 +897,12 @@ EOF
 	run "$timeout_cmd" 3 env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" PATH="/usr/bin:/bin" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 mole_source_installer
-run_install_probe_with_timeout 1 /bin/bash -c 'exit 0' || {
-	echo "UNEXPECTED_FAST_PROBE_FAILURE"
+fast_rc=0
+run_install_probe_with_timeout 1 /bin/bash -c 'exit 0' || fast_rc=$?
+if [[ $fast_rc -ne 0 ]]; then
+	echo "UNEXPECTED_FAST_PROBE_FAILURE rc=$fast_rc"
 	exit 1
-}
+fi
 if run_install_probe_with_timeout 0.1 /bin/bash -c 'trap "" TERM; sleep 5 & wait'; then
 	echo "UNEXPECTED_PROBE_SUCCESS"
 	exit 1
@@ -913,6 +915,36 @@ EOF
 	}
 	[[ "$output" != *"UNEXPECTED_FAST_PROBE_FAILURE"* ]] || return 1
 	[[ "$output" != *"UNEXPECTED_PROBE_SUCCESS"* ]]
+}
+
+@test "installer probes run the system perl, not a broken PATH shim (#2149)" {
+	# A plenv shim with no version selected: it never runs anything.
+	mole_test_fake_command perl 'echo "plenv: perl: command not found" >&2; exit 127'
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+# Stock macOS has no timeout binary, so every probe takes the perl branch.
+command() {
+	if [[ "${1:-}" == "-v" && ("${2:-}" == "gtimeout" || "${2:-}" == "timeout") ]]; then
+		return 1
+	fi
+	builtin command "$@"
+}
+probe_rc=0
+run_install_probe_with_timeout 5 /bin/echo PROBE_RAN || probe_rc=$?
+printf 'PROBE_RC=%s\n' "$probe_rc"
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"PROBE_RAN"* ]] || {
+		echo "$output"
+		return 1
+	}
+	[[ "$output" == *"PROBE_RC=0"* ]]
 }
 
 @test "standalone installer cleans source temp under trailing-slash TMPDIR" {
@@ -1247,6 +1279,24 @@ fi
 EOF
 
 	[ "$status" -eq 0 ]
+}
+
+@test "write_install_channel_metadata rewrites the receipt when noclobber is inherited" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" SHELLOPTS=noclobber /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+CONFIG_DIR="$HOME/config"
+mkdir -p "$CONFIG_DIR"
+printf 'CHANNEL=nightly\nCOMMIT_HASH=old\n' >| "$CONFIG_DIR/install_channel"
+
+write_install_channel_metadata "stable" "" "update-123-456-789"
+EOF
+
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	grep -qx 'CHANNEL=stable' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	grep -qx 'INSTALL_RECEIPT=update-123-456-789' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	! grep -q '^COMMIT_HASH=' "$HOME/config/install_channel" || { cat "$HOME/config/install_channel"; return 1; }
+	! ls "$HOME/config"/install_channel.?????? > /dev/null 2>&1 || { ls "$HOME/config"; return 1; }
 }
 
 @test "main source archives are pinned when a commit is known" {
@@ -1771,6 +1821,311 @@ EOF
 	[[ "$output" != *"BREW_CALLED"* ]]
 }
 
+@test "installer update leaves a Homebrew Mole it did not invoke alone" {
+	# `mo update` from a manual copy runs install.sh --update with that copy's
+	# directory as --prefix. A keg beside it must stay untouched whichever copy
+	# comes first in PATH: handing the run to update_via_homebrew ran brew update
+	# and brew upgrade mole on the keg.
+	local layout trace
+	for layout in manual-first brew-first; do
+		trace="$HOME/brew-update-$layout.calls"
+		run_installer_update_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		# Only the manual-first layout makes check_requirements report the keg.
+		if [[ "$layout" == manual-first ]]; then
+			[[ "$output" == *"brew uninstall --force mole"* ]] || {
+				echo "$layout: $output"
+				return 1
+			}
+		fi
+		[[ "$output" == *"Already on latest version, 1.0.0"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+
+	# Without the launcher this run would write in the target, the keg still
+	# updates through Homebrew: the keg's own launcher file, an unrelated file
+	# named mole, a stale launcher pinned to a removed keg (#1488), or a link to
+	# the manual launcher, which install_files would replace with a file.
+	for layout in keg-prefix foreign-mole stale-brew-launcher linked-launcher; do
+		trace="$HOME/brew-update-$layout.calls"
+		run_installer_update_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		grep -qx 'upgrade mole' "$trace" || {
+			echo "$layout: no brew upgrade: $output"
+			return 1
+		}
+	done
+}
+
+@test "installer allows manual reinstall beside a Homebrew keg when install dir holds the pinned launcher" {
+	# Reinstall paths (mo update --force, --nightly, nightly->stable, repair,
+	# fallback, self-heal) invoke install.sh with ACTION=install plus --prefix
+	# and --config. When Homebrew's mole precedes the manual copy in PATH,
+	# check_requirements must allow reinstalling the pinned manual copy while
+	# still refusing empty, foreign, or Homebrew-owned target directories.
+	local layout trace
+	for layout in pinned-manual legacy-double-quoted; do
+		trace="$HOME/brew-reinstall-$layout.calls"
+		run_installer_check_beside_keg "$layout" "$trace"
+		[ "$status" -eq 0 ] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ "$output" == *"CHECK_PASSED=yes"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ "$output" != *"Mole is installed via Homebrew"* ]] || {
+			echo "$layout: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+
+	for layout in empty foreign-mole foreign-pinned foreign-double-quoted keg-prefix keg-pinned keg-symlinked-dir keg-config-pinned brew-bin stale-brew-launcher linked-launcher; do
+		trace="$HOME/brew-reinstall-$layout.calls"
+		run_installer_check_beside_keg "$layout" "$trace"
+		[ "$status" -eq 1 ] || {
+			echo "$layout: expected exit 1, got $status: $output"
+			return 1
+		}
+		[[ "$output" == *"Mole is installed via Homebrew"* ]] || {
+			echo "$layout: missing Homebrew refusal: $output"
+			return 1
+		}
+		[[ "$output" != *"CHECK_PASSED=yes"* ]] || {
+			echo "$layout: unexpectedly passed: $output"
+			return 1
+		}
+		[[ ! -s "$trace" ]] || {
+			echo "$layout: brew ran: $(tr '\n' ';' < "$trace")"
+			return 1
+		}
+	done
+}
+
+run_installer_check_beside_keg() {
+	local layout="$1" trace="$2"
+	rm -f "$trace"
+	rm -rf "$HOME/manual-reinstall" "$HOME/fakebrew-reinstall" "$HOME/fake-bin-reinstall"
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" BREW_TRACE="$trace" LAYOUT="$layout" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+
+log_error() { printf 'ERROR:%s\n' "$*"; }
+log_warning() { printf 'WARNING:%s\n' "$*"; }
+log_info() { :; }
+run_install_probe_with_timeout() {
+	[[ "$1" == 2 && "$2" == "/usr/bin/sw_vers" ]] || return 98
+	printf '14.0\n'
+}
+manual="$HOME/manual-reinstall/bin"
+CONFIG_DIR="$HOME/manual-reinstall/config"
+keg="$HOME/fakebrew-reinstall/Cellar/mole/1.0.0"
+mkdir -p "$manual" "$CONFIG_DIR" "$keg/bin" "$keg/libexec" "$HOME/fakebrew-reinstall/bin" "$HOME/fake-bin-reinstall"
+cp "$PROJECT_ROOT/mole" "$keg/libexec/mole"
+chmod +x "$keg/libexec/mole"
+ln -s ../libexec/mole "$keg/bin/mole"
+ln -s ../Cellar/mole/1.0.0/bin/mole "$HOME/fakebrew-reinstall/bin/mole"
+
+pin_reinstall_launcher() {
+	local word
+	word=$(LC_ALL=C printf '%q' "$2")
+	word=${word//\\/\\\\}
+	word=${word//&/\\&}
+	word=${word//|/\\|}
+	cp "$PROJECT_ROOT/mole" "$1"
+	/usr/bin/sed -i '' "s|^SCRIPT_DIR=.*|SCRIPT_DIR=$word|" "$1"
+	chmod +x "$1"
+}
+
+cat > "$HOME/fake-bin-reinstall/brew" << 'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$BREW_TRACE"
+exit 0
+STUB
+chmod +x "$HOME/fake-bin-reinstall/brew"
+
+# Brew-first PATH: `command -v mole` resolves Homebrew's Cellar symlink.
+export PATH="$HOME/fakebrew-reinstall/bin:$manual:$HOME/fake-bin-reinstall:/usr/bin:/bin"
+export HOMEBREW_PREFIX="$HOME/fakebrew-reinstall"
+
+case "$LAYOUT" in
+	pinned-manual)
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$manual"
+		;;
+	legacy-double-quoted)
+		# Older installers (e.g. V1.55.0) pinned SCRIPT_DIR with double quotes.
+		cat > "$manual/mole" << LEGACY
+#!/bin/bash
+# Mole - Main Entry Point
+SCRIPT_DIR="$CONFIG_DIR"
+source "\$SCRIPT_DIR/lib/core/common.sh"
+VERSION="1.55.0"
+LEGACY
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	empty)
+		INSTALL_DIR="$manual"
+		;;
+	foreign-mole)
+		printf '#!/bin/sh\necho not mole\n' > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	foreign-pinned)
+		config_word=$(
+			export LC_ALL=C
+			printf '%q' "$CONFIG_DIR"
+		)
+		printf '#!/bin/bash\nSCRIPT_DIR=%s\nVERSION="1.0.0"\necho not mole\n' "$config_word" > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	foreign-double-quoted)
+		printf '#!/bin/bash\nSCRIPT_DIR="%s"\nVERSION="1.55.0"\necho not mole\n' "$CONFIG_DIR" > "$manual/mole"
+		chmod +x "$manual/mole"
+		INSTALL_DIR="$manual"
+		;;
+	keg-prefix)
+		INSTALL_DIR="$keg/libexec"
+		;;
+	keg-pinned)
+		pin_reinstall_launcher "$keg/libexec/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$keg/libexec"
+		;;
+	keg-symlinked-dir)
+		pin_reinstall_launcher "$keg/libexec/mole" "$CONFIG_DIR"
+		ln -s "$keg/libexec" "$HOME/manual-reinstall/keg-link"
+		INSTALL_DIR="$HOME/manual-reinstall/keg-link"
+		;;
+	keg-config-pinned)
+		CONFIG_DIR="$keg/libexec"
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$manual"
+		;;
+	brew-bin)
+		INSTALL_DIR="$HOME/fakebrew-reinstall/bin"
+		;;
+	stale-brew-launcher)
+		INSTALL_DIR="$HOME/manual-reinstall/stale"
+		mkdir -p "$INSTALL_DIR"
+		pin_reinstall_launcher "$INSTALL_DIR/mole" "$HOME/fakebrew-reinstall/Cellar/mole/0.9.0/libexec"
+		;;
+	linked-launcher)
+		pin_reinstall_launcher "$manual/mole" "$CONFIG_DIR"
+		INSTALL_DIR="$HOME/manual-reinstall/alias"
+		mkdir -p "$INSTALL_DIR"
+		ln -s "$manual/mole" "$INSTALL_DIR/mole"
+		;;
+	*)
+		printf 'unknown layout: %s\n' "$LAYOUT" >&2
+		exit 2
+		;;
+esac
+
+ACTION=install
+OSTYPE=darwin23
+check_requirements
+printf 'CHECK_PASSED=yes\n'
+EOF
+}
+
+run_installer_update_beside_keg() {
+	local layout="$1" trace="$2"
+	rm -f "$trace"
+	rm -rf "$HOME/manual-update" "$HOME/fakebrew-update" "$HOME/fake-bin-update"
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" BREW_TRACE="$trace" LAYOUT="$layout" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+
+log_error() { printf 'ERROR:%s\n' "$*"; }
+log_warning() { printf 'WARNING:%s\n' "$*"; }
+log_info() { :; }
+run_install_probe_with_timeout() {
+	[[ "$1" == 2 && "$2" == "/usr/bin/sw_vers" ]] || return 98
+	printf '14.0\n'
+}
+manual="$HOME/manual-update/bin"
+CONFIG_DIR="$HOME/manual-update/config"
+keg="$HOME/fakebrew-update/Cellar/mole/1.0.0"
+mkdir -p "$manual" "$CONFIG_DIR" "$keg/bin" "$keg/libexec" "$HOME/fakebrew-update/bin" "$HOME/fake-bin-update"
+cp "$PROJECT_ROOT/mole" "$keg/libexec/mole"
+chmod +x "$keg/libexec/mole"
+ln -s ../libexec/mole "$keg/bin/mole"
+# A launcher pinned the way install_files pins it, sed escaping included.
+pin_launcher() {
+	local word
+	word=$(LC_ALL=C printf '%q' "$2")
+	word=${word//\\/\\\\}
+	word=${word//&/\\&}
+	word=${word//|/\\|}
+	cp "$PROJECT_ROOT/mole" "$1"
+	/usr/bin/sed -i '' "s|^SCRIPT_DIR=.*|SCRIPT_DIR=$word|" "$1"
+	chmod +x "$1"
+}
+if [[ "$LAYOUT" == stale-brew-launcher ]]; then
+	pin_launcher "$HOME/fakebrew-update/bin/mole" "$HOME/fakebrew-update/Cellar/mole/0.9.0/libexec"
+else
+	ln -s ../Cellar/mole/1.0.0/bin/mole "$HOME/fakebrew-update/bin/mole"
+fi
+if [[ "$LAYOUT" == foreign-mole ]]; then
+	printf '#!/bin/sh\necho not mole\n' > "$manual/mole"
+	chmod +x "$manual/mole"
+else
+	pin_launcher "$manual/mole" "$CONFIG_DIR"
+fi
+cat > "$HOME/fake-bin-update/brew" << 'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >> "$BREW_TRACE"
+exit 0
+STUB
+chmod +x "$HOME/fake-bin-update/brew"
+case "$LAYOUT" in
+	brew-first | keg-prefix)
+		export PATH="$HOME/fakebrew-update/bin:$manual:$HOME/fake-bin-update:/usr/bin:/bin"
+		;;
+	*)
+		export PATH="$manual:$HOME/fakebrew-update/bin:$HOME/fake-bin-update:/usr/bin:/bin"
+		;;
+esac
+INSTALL_DIR="$manual"
+[[ "$LAYOUT" == keg-prefix ]] && INSTALL_DIR="$keg/libexec"
+[[ "$LAYOUT" == stale-brew-launcher ]] && INSTALL_DIR="$HOME/fakebrew-update/bin"
+if [[ "$LAYOUT" == linked-launcher ]]; then
+	INSTALL_DIR="$HOME/manual-update/alias"
+	mkdir -p "$INSTALL_DIR"
+	ln -s "$manual/mole" "$INSTALL_DIR/mole"
+fi
+export HOMEBREW_PREFIX="$HOME/fakebrew-update"
+# The manual copy is already current, so its update path ends at the version
+# check without installing anything.
+SOURCE_DIR="$PROJECT_ROOT"
+get_installed_version() { printf '1.0.0\n'; }
+get_source_version() { printf '1.0.0\n'; }
+ACTION=update
+OSTYPE=darwin23
+perform_update
+EOF
+}
+
 @test "release verification fetches SHA256SUMS and its attestation once per tag" {
 	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -1827,4 +2182,230 @@ EOF
 	[[ "$output" == *"SAME_TAG_COUNTS=1,1"* ]] || return 1
 	[[ "$output" == *"NEW_TAG_COUNTS=2,2"* ]] || return 1
 	[[ "$output" == *"TAMPER_REJECTED=yes"* ]] || return 1
+}
+
+@test "install_files chmods only Mole-installed bin scripts in a shared config dir" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/install"
+CONFIG_DIR="$HOME/shared-local"
+EXTERNAL_DIR="$HOME/external"
+mkdir -p "$SOURCE_DIR/bin" "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$INSTALL_DIR" "$EXTERNAL_DIR"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' > "$SOURCE_DIR/mole"
+printf '%s\n' '#!/bin/bash' 'echo clean' > "$SOURCE_DIR/bin/clean.sh"
+printf '%s\n' '#!/bin/bash' 'echo status' > "$SOURCE_DIR/bin/status.sh"
+chmod 644 "$SOURCE_DIR/bin/clean.sh" "$SOURCE_DIR/bin/status.sh"
+
+printf 'unrelated config\n' > "$CONFIG_DIR/bin/unrelated.conf"
+chmod 644 "$CONFIG_DIR/bin/unrelated.conf"
+printf 'private key\n' > "$CONFIG_DIR/bin/private.key"
+chmod 600 "$CONFIG_DIR/bin/private.key"
+
+printf 'external secret\n' > "$EXTERNAL_DIR/secret.dat"
+chmod 600 "$EXTERNAL_DIR/secret.dat"
+ln -s "$EXTERNAL_DIR/secret.dat" "$CONFIG_DIR/bin/external-link"
+
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+
+install_files
+
+[[ -x "$CONFIG_DIR/bin/clean.sh" ]] || { echo "clean.sh not executable"; exit 1; }
+[[ -x "$CONFIG_DIR/bin/status.sh" ]] || { echo "status.sh not executable"; exit 1; }
+[[ "$(/usr/bin/stat -f %Lp "$CONFIG_DIR/bin/unrelated.conf")" == "644" ]] || {
+	echo "unrelated.conf mode changed: $(/usr/bin/stat -f %Lp "$CONFIG_DIR/bin/unrelated.conf")"
+	exit 1
+}
+[[ "$(/usr/bin/stat -f %Lp "$CONFIG_DIR/bin/private.key")" == "600" ]] || {
+	echo "private.key mode changed: $(/usr/bin/stat -f %Lp "$CONFIG_DIR/bin/private.key")"
+	exit 1
+}
+[[ "$(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/secret.dat")" == "600" ]] || {
+	echo "external symlink target mode changed: $(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/secret.dat")"
+	exit 1
+}
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "install_files does not follow a pre-existing symlink at a Mole bin target" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -uo pipefail
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/install"
+CONFIG_DIR="$HOME/shared-local"
+EXTERNAL_DIR="$HOME/external"
+mkdir -p "$SOURCE_DIR/bin" "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$INSTALL_DIR" "$EXTERNAL_DIR"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' > "$SOURCE_DIR/mole"
+printf '%s\n' '#!/bin/bash' 'echo new-clean' > "$SOURCE_DIR/bin/clean.sh"
+chmod 644 "$SOURCE_DIR/bin/clean.sh"
+
+printf 'keep-secret\n' > "$EXTERNAL_DIR/target.dat"
+chmod 600 "$EXTERNAL_DIR/target.dat"
+ln -s "$EXTERNAL_DIR/target.dat" "$CONFIG_DIR/bin/clean.sh"
+
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+
+rc=0
+install_files > /dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || { echo "expected failure on pre-existing symlink"; exit 1; }
+[[ "$(cat "$EXTERNAL_DIR/target.dat")" == "keep-secret" ]] || { echo "external target overwritten"; exit 1; }
+[[ "$(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/target.dat")" == "600" ]] || {
+	echo "external target mode changed: $(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/target.dat")"
+	exit 1
+}
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "install_files refuses symlinked CONFIG_DIR/install.sh without touching its target" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -uo pipefail
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/install"
+CONFIG_DIR="$HOME/shared-local"
+EXTERNAL_DIR="$HOME/external"
+mkdir -p "$SOURCE_DIR/bin" "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$INSTALL_DIR" "$EXTERNAL_DIR"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' > "$SOURCE_DIR/mole"
+printf '%s\n' '#!/bin/bash' 'echo new-installer' > "$SOURCE_DIR/install.sh"
+printf '%s\n' '#!/bin/bash' 'echo clean' > "$SOURCE_DIR/bin/clean.sh"
+
+printf 'external-install-secret\n' > "$EXTERNAL_DIR/install-target.dat"
+chmod 600 "$EXTERNAL_DIR/install-target.dat"
+ln -s "$EXTERNAL_DIR/install-target.dat" "$CONFIG_DIR/install.sh"
+
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+
+rc=0
+install_files > /dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || { echo "expected failure on symlinked CONFIG_DIR/install.sh"; exit 1; }
+[[ "$(cat "$EXTERNAL_DIR/install-target.dat")" == "external-install-secret" ]] || {
+	echo "external install.sh target overwritten"
+	exit 1
+}
+[[ "$(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/install-target.dat")" == "600" ]] || {
+	echo "external install.sh target mode changed: $(/usr/bin/stat -f %Lp "$EXTERNAL_DIR/install-target.dat")"
+	exit 1
+}
+[[ ! -e "$INSTALL_DIR/mole" ]] || { echo "launcher was written despite symlink refusal"; exit 1; }
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "installer refuses symlinked CONFIG_DIR/bin without modifying the external directory" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -uo pipefail
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/missing-install-dir"
+CONFIG_DIR="$HOME/shared-local"
+EXTERNAL_BIN="$HOME/external-bin"
+mkdir -p "$SOURCE_DIR/bin" "$CONFIG_DIR/lib" "$EXTERNAL_BIN"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' > "$SOURCE_DIR/mole"
+printf '%s\n' '#!/bin/bash' 'echo clean' > "$SOURCE_DIR/bin/clean.sh"
+chmod 644 "$SOURCE_DIR/bin/clean.sh"
+
+printf 'unrelated-secret\n' > "$EXTERNAL_BIN/keep.key"
+chmod 600 "$EXTERNAL_BIN/keep.key"
+ln -s "$EXTERNAL_BIN" "$CONFIG_DIR/bin"
+
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+
+create_rc=0
+(create_directories > /dev/null 2>&1) || create_rc=$?
+[[ "$create_rc" -ne 0 ]] || { echo "create_directories accepted symlinked CONFIG_DIR/bin"; exit 1; }
+[[ ! -e "$INSTALL_DIR" ]] || { echo "create_directories created INSTALL_DIR before symlink refusal"; exit 1; }
+
+mkdir -p "$INSTALL_DIR"
+install_rc=0
+install_files > /dev/null 2>&1 || install_rc=$?
+[[ "$install_rc" -ne 0 ]] || { echo "install_files accepted symlinked CONFIG_DIR/bin"; exit 1; }
+
+[[ ! -e "$EXTERNAL_BIN/clean.sh" ]] || { echo "clean.sh copied into external directory"; exit 1; }
+[[ "$(cat "$EXTERNAL_BIN/keep.key")" == "unrelated-secret" ]] || { echo "external file changed"; exit 1; }
+[[ "$(/usr/bin/stat -f %Lp "$EXTERNAL_BIN/keep.key")" == "600" ]] || {
+	echo "external file mode changed: $(/usr/bin/stat -f %Lp "$EXTERNAL_BIN/keep.key")"
+	exit 1
+}
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "install_files refuses a directory colliding with CONFIG_DIR/install.sh without modifying launcher" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -uo pipefail
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/install"
+CONFIG_DIR="$HOME/shared-local"
+mkdir -p "$SOURCE_DIR/bin" "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$CONFIG_DIR/install.sh" "$INSTALL_DIR"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' 'new launcher' > "$SOURCE_DIR/mole"
+printf '%s\n' '#!/bin/bash' 'echo new-installer' > "$SOURCE_DIR/install.sh"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR=/pinned/old' 'old launcher' > "$INSTALL_DIR/mole"
+
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+
+rc=0
+install_files > /dev/null 2>&1 || rc=$?
+[[ "$rc" -ne 0 ]] || { echo "expected failure on directory colliding with CONFIG_DIR/install.sh"; exit 1; }
+grep -qx 'old launcher' "$INSTALL_DIR/mole" || { echo "launcher was modified despite directory collision"; exit 1; }
+[[ ! -e "$CONFIG_DIR/install.sh/install.sh" ]] || { echo "install.sh copied inside colliding directory"; exit 1; }
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+}
+
+@test "install_files tolerates empty source bin and lib dirs under nullglob and set -u" {
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+shopt -s nullglob
+mole_source_installer
+SOURCE_DIR="$HOME/source"
+INSTALL_DIR="$HOME/install"
+CONFIG_DIR="$HOME/config"
+mkdir -p "$SOURCE_DIR/bin" "$SOURCE_DIR/lib" "$CONFIG_DIR/bin" "$CONFIG_DIR/lib" "$INSTALL_DIR"
+printf '%s\n' '#!/bin/bash' 'SCRIPT_DIR="old"' > "$SOURCE_DIR/mole"
+resolve_source_dir() { :; }
+needs_sudo() { return 1; }
+maybe_sudo() { "$@"; }
+download_binary() { return 0; }
+install_files
+[[ -x "$INSTALL_DIR/mole" ]] || exit 1
+EOF
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
 }

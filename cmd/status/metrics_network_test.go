@@ -31,6 +31,91 @@ func TestCollectProxyFromEnvSupportsAllProxy(t *testing.T) {
 	}
 }
 
+func TestCollectProxyFromEnvNeverLeaksCredentialsOnParseFailure(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		wantHost string
+	}{
+		{
+			name:     "percent_in_password",
+			raw:      "http://alice:sec%ZZret@proxy.corp.local:8080/path",
+			wantHost: "proxy.corp.local:8080",
+		},
+		{
+			name:     "at_sign_in_password",
+			raw:      "https://alice:p@ssword@proxy.corp.local:8443",
+			wantHost: "proxy.corp.local:8443",
+		},
+		{
+			name:     "brackets_in_password",
+			raw:      "socks5://alice:pa[1]ss@10.0.0.5:1080",
+			wantHost: "10.0.0.5:1080",
+		},
+		{
+			name:     "credentials_with_no_host",
+			raw:      "http://alice:sec%ZZret@",
+			wantHost: "Proxy",
+		},
+		{
+			name:     "hash_in_password",
+			raw:      "http://alice:sec#ret@proxy.corp.local:8080",
+			wantHost: "Proxy",
+		},
+		{
+			name:     "slash_in_password",
+			raw:      "http://alice:sec/ret@proxy.corp.local:8080",
+			wantHost: "Proxy",
+		},
+		{
+			name:     "at_sign_and_slash_in_password",
+			raw:      "http://alice:p@ss/ret@proxy.corp.local:8080",
+			wantHost: "Proxy",
+		},
+		{
+			name:     "question_mark_after_digits",
+			raw:      "http://alice:12?ret@proxy.corp.local:8080",
+			wantHost: "Proxy",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectProxyFromEnv(func(key string) string {
+				if key == "HTTP_PROXY" {
+					return tc.raw
+				}
+				return ""
+			})
+			if !got.Enabled {
+				t.Fatalf("expected proxy enabled")
+			}
+			if got.Host != tc.wantHost {
+				t.Fatalf("host = %q, want %q", got.Host, tc.wantHost)
+			}
+			if strings.Contains(got.Host, "alice") || strings.Contains(got.Host, "sec%ZZret") || strings.Contains(got.Host, "p@ssword") || strings.Contains(got.Host, "pa[1]ss") {
+				t.Fatalf("proxy credentials leaked in host: %q", got.Host)
+			}
+		})
+	}
+}
+
+func TestCollectProxyFromScutilOutputIPv6HostPort(t *testing.T) {
+	out := `
+<dictionary> {
+  SOCKSEnable : 1
+  SOCKSProxy : ::1
+  SOCKSPort : 1080
+}`
+	got := collectProxyFromScutilOutput(out)
+	if !got.Enabled || got.Type != "SOCKS" {
+		t.Fatalf("unexpected proxy status: %+v", got)
+	}
+	if got.Host != "[::1]:1080" {
+		t.Fatalf("host = %q, want [::1]:1080", got.Host)
+	}
+}
+
 func TestCollectProxyFromScutilOutputPAC(t *testing.T) {
 	out := `
 <dictionary> {
@@ -169,8 +254,8 @@ func TestCollectNetworkClampsCounterReset(t *testing.T) {
 
 	base := time.Now()
 	c := &Collector{
-		prevNet: map[string]gopsutilnet.IOCountersStat{
-			"en0": {Name: "en0", BytesRecv: 1024 * 1024, BytesSent: 1024 * 1024},
+		prevNet: map[string]networkSample{
+			"en0": {IOCountersStat: gopsutilnet.IOCountersStat{Name: "en0", BytesRecv: 1024 * 1024, BytesSent: 1024 * 1024}, at: base},
 		},
 		lastNetAt:    base,
 		rxHistoryBuf: NewRingBuffer(NetworkHistorySize),
@@ -256,7 +341,7 @@ func TestCollectNetworkDefaultTunnel(t *testing.T) {
 	ioCountersFunc = func(bool) ([]gopsutilnet.IOCountersStat, error) {
 		return append([]gopsutilnet.IOCountersStat(nil), counters...), nil
 	}
-	c := &Collector{prevNet: make(map[string]gopsutilnet.IOCountersStat), cachedNetIPs: map[string]string{"en0": "192.0.2.1"}, lastNetIPAt: now}
+	c := &Collector{prevNet: make(map[string]networkSample), cachedNetIPs: map[string]string{"en0": "192.0.2.1"}, lastNetIPAt: now}
 	c.primeNetworkCounters(now)
 	for _, step := range []struct {
 		route  string
@@ -327,7 +412,7 @@ func TestCollectNetworkKeepsIdleDefaultInterface(t *testing.T) {
 		return append([]gopsutilnet.IOCountersStat(nil), counters...), nil
 	}
 	now := time.Now()
-	c := &Collector{prevNet: make(map[string]gopsutilnet.IOCountersStat), defaultNetInterface: "en0", cachedNetIPs: map[string]string{}, lastNetIPAt: now}
+	c := &Collector{prevNet: make(map[string]networkSample), defaultNetInterface: "en0", cachedNetIPs: map[string]string{}, lastNetIPAt: now}
 	c.primeNetworkCounters(now)
 	names3 := func(got []NetworkStatus) string {
 		var out []string
@@ -387,7 +472,7 @@ func TestCollectNetworkMarksRoutedInterface(t *testing.T) {
 	}
 	now := time.Now()
 	c := &Collector{
-		prevNet:             make(map[string]gopsutilnet.IOCountersStat),
+		prevNet:             make(map[string]networkSample),
 		defaultNetInterface: "en7",
 		cachedNetIPs:        map[string]string{"en0": "192.0.2.10", "en7": "198.51.100.7"},
 		lastNetIPAt:         now,

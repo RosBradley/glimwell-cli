@@ -26,6 +26,7 @@ import re
 import subprocess
 import sys
 
+RUN_LIMIT = 100
 REQUIRED = ("Check", "Validation", "CodeQL", "Nix", "Secrets")
 EVIDENCE_EVENTS = {"push", "workflow_dispatch", "schedule"}
 
@@ -54,7 +55,9 @@ NON_CODE = re.compile(
 READS = {
     # check.sh: diagnostic placement scans README, CONTRIBUTING, docs/*.md and
     # the issue templates; the incident ledger and skill command audits read
-    # docs/incidents.md, skills/ and the plugin copy.
+    # docs/incidents.md, skills/ and the plugin copy; the guidance budget reads
+    # AGENTS.md, .claude/rules and the .agents links, and the source bans read
+    # every README copy.
     "Check": re.compile(
         r"^README\.md$"
         r"|^CONTRIBUTING\.md$"
@@ -62,6 +65,10 @@ READS = {
         r"|^\.github/ISSUE_TEMPLATE/"
         r"|^skills/"
         r"|^plugins/"
+        r"|^AGENTS\.md$"
+        r"|^README_[^/]*\.md$"
+        r"|^\.claude/rules/"
+        r"|^\.agents/"
     ),
     # tests/scripts.bats reads README, CONTRIBUTING and the release-notes skill,
     # tests/format_on_edit_hook.bats the hook, the .agents links and the
@@ -98,7 +105,7 @@ def _gh(args: list[str]) -> str:
 
 
 def runs_for(repo: str, sha: str) -> list[dict]:
-    out = _gh(["run", "list", "--repo", repo, "--commit", sha, "--limit", "100",
+    out = _gh(["run", "list", "--repo", repo, "--commit", sha, "--limit", str(RUN_LIMIT),
                "--json", "name,event,status,conclusion"])
     return json.loads(out or "[]")
 
@@ -177,6 +184,12 @@ def evaluate(repo: str, target: str, api=None, limit: int = 100) -> tuple[list[s
                     problems.append(f"{workflow} on {sha[:12]} did not pass (failed, cancelled or still running)")
                 else:
                     notes.append(f"{workflow} skipped {target[:12]} by its path filter; inherits green from {sha[:12]}")
+                break
+            # A failed run may be just beyond the returned page. Only a
+            # complete list can establish absence for path-filter inheritance.
+            if len(runs(sha)) >= RUN_LIMIT:
+                problems.append(f"{workflow} has no run among the first {RUN_LIMIT} results on {sha[:12]}; "
+                                "cannot prove a path-filter skip")
                 break
             changed, parent = commit(sha)
             if changed is None:
