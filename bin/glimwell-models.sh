@@ -44,7 +44,12 @@ readonly MODELS_FIELD_SEP=$'\x1f'
 # so Ollama models can check them with Hugging Face, and where their files
 # wait while Ollama adds them.
 HF_RECORD="$HOME/.config/mole/glimwell-hf-models"
-HF_STAGING="$HOME/Library/Caches/glimwell/models/hf"
+# Not in ~/Library/Caches: clean sweeps Glimwell's cache there whole, and
+# would take a download under way, or one kept to be picked up, with it. The
+# Glimwell app keeps its downloads in the same folder and lists what's left.
+HF_STAGING="$HOME/Library/Application Support/Glimwell/models/hf"
+# Where they waited before; a download kept there moves when it's started again.
+HF_STAGING_OLD="$HOME/Library/Caches/glimwell/models/hf"
 readonly HF_REPO_RE='^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$'
 
 MODE="update"
@@ -1130,6 +1135,19 @@ hf_staging_dir() {
     printf '%s/%s' "$HF_STAGING" "${1//\//--}"
 }
 
+# A download an earlier version kept in the old folder moves to the one used
+# now, so starting it again still continues it. Leaves it where one is
+# already in the new folder, or it isn't a plain folder.
+hf_adopt_old_staging() {
+    local dir="$1" old
+    old="$HF_STAGING_OLD/${dir##*/}"
+    [[ "$dir" == "$HF_STAGING"/* && "$dir" != *..* ]] || return 0
+    [[ -d "$old" && ! -L "$old" && ! -e "$dir" ]] || return 0
+    mkdir -p "$HF_STAGING" 2> /dev/null || return 0
+    chmod 700 "$HF_STAGING" 2> /dev/null || true
+    mv "$old" "$dir" 2> /dev/null || true
+}
+
 hf_record_remove() {
     local name="$1" line kept
     [[ -f "$HF_RECORD" ]] || return 0
@@ -1171,6 +1189,7 @@ hf_install() {
         return 0
     }
     dir=$(hf_staging_dir "$repo")
+    hf_adopt_old_staging "$dir"
     trial="${name%:latest}-glimwell-check"
     model_heading "$repo"
     if ! glimwell_run_shown "$MODELS_HELPER" hf-download "$repo" "$sha" "$dir"; then
@@ -1232,7 +1251,7 @@ record_hf_failure() {
 hf_remove_staging() {
     local dir="$1"
     [[ "$dir" == "$HF_STAGING"/* && "$dir" != *..* && -d "$dir" ]] || return 0
-    rm -rf "$dir" # SAFE: Glimwell's own Hugging Face download folder under ~/Library/Caches/glimwell/models/hf, already added to Ollama
+    rm -rf "$dir" # SAFE: Glimwell's own Hugging Face download folder under ~/Library/Application Support/Glimwell/models/hf, already added to Ollama
 }
 
 # Read hf-files rows ("files repo sha bytes count name") into the F_ arrays;

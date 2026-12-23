@@ -550,7 +550,7 @@ hf_models() {
 	[[ "$output" == *"Added as hf.co/mlx-community/qwen3.5-9b-4bit:latest, and it works"* ]] || return 1
 	[[ "$output" == *"Press any key to go back."* ]] || return 1
 	[[ "$output" == *"Some models did not finish"*"Added"*"1"*"Not done: hf.co/someone/gemma-4-nochat-bf16:latest: it was removed again because its family has no chat template in Ollama"* ]] || return 1
-	local staging="$HOME/Library/Caches/glimwell/models/hf"
+	local staging="$HOME/Library/Application Support/Glimwell/models/hf"
 	[ "$(grep -v '^hf-files' "$CALLS")" = "hf-download mlx-community/Qwen3.5-9B-4bit $HF_SHA $staging/mlx-community--Qwen3.5-9B-4bit
 ollama create hf.co/mlx-community/qwen3.5-9b-4bit-glimwell-check
 hf-verify hf.co/mlx-community/qwen3.5-9b-4bit-glimwell-check
@@ -580,7 +580,7 @@ ollama rm hf.co/someone/gemma-4-nochat-bf16-glimwell-check" ] || { cat "$CALLS";
 		printf "\nx" | main --huggingface
 	' bash "$PROJECT_ROOT/bin/glimwell-models.sh" "$SCRIPTED"
 	[ "$status" -eq 1 ] || { echo "$output"; return 1; }
-	local part="$HOME/Library/Caches/glimwell/models/hf/me--broken-4bit"
+	local part="$HOME/Library/Application Support/Glimwell/models/hf/me--broken-4bit"
 	[[ "$output" == *"Not done: hf.co/me/broken-4bit:latest: model.safetensors: HTTP 503"* ]] || return 1
 	[[ "$output" == *"The downloaded part is kept in $part, so trying again continues"* ]] || return 1
 	[ -f "$part/model.safetensors.part" ] || return 1
@@ -641,6 +641,32 @@ ollama rm hf.co/me/m-4bit-glimwell-check" ]] || { cat "$CALLS"; return 1; }
 	[ "$(cat "$HOME/.config/mole/glimwell-hf-models")" = "other:latest"$'\t'"me/Other"$'\t'"$HF_SHA" ]
 }
 
+@test "a Hugging Face download kept in the old cache folder moves to the folder used now" {
+	local old="$HOME/Library/Caches/glimwell/models/hf"
+	local new="$HOME/Library/Application Support/Glimwell/models/hf"
+	mkdir -p "$old/me--kept-4bit" "$old/me--both-4bit" "$new/me--both-4bit" "$BATS_TEST_TMPDIR/elsewhere"
+	printf 'old part' > "$old/me--kept-4bit/model.safetensors.part"
+	printf 'old' > "$old/me--both-4bit/a"
+	printf 'new' > "$new/me--both-4bit/a"
+	ln -s "$BATS_TEST_TMPDIR/elsewhere" "$old/me--link-4bit"
+	run models_env /bin/bash -c '
+		source "$1"
+		for repo in me/kept-4bit me/both-4bit me/link-4bit me/none-4bit; do
+			hf_adopt_old_staging "$(hf_staging_dir "$repo")"
+		done
+	' bash "$PROJECT_ROOT/bin/glimwell-models.sh"
+	[ "$status" -eq 0 ] || { echo "$output"; return 1; }
+	# Kept to continue: moved whole.
+	[ "$(cat "$new/me--kept-4bit/model.safetensors.part")" = "old part" ] || return 1
+	[ ! -e "$old/me--kept-4bit" ] || return 1
+	# One already in the new folder wins; a link is never followed.
+	[ "$(cat "$new/me--both-4bit/a")" = "new" ] || return 1
+	[ -d "$old/me--both-4bit" ] || return 1
+	[ -L "$old/me--link-4bit" ] || return 1
+	[ ! -e "$new/me--link-4bit" ] || return 1
+	[ ! -e "$new/me--none-4bit" ]
+}
+
 @test "a run stopped while a Hugging Face model starts removes its check model from Ollama" {
 	run models_env MOLE_CURRENT_COMMAND=models /bin/bash -c '
 		source "$1"
@@ -652,7 +678,7 @@ ollama rm hf.co/me/m-4bit-glimwell-check" ]] || { cat "$CALLS"; return 1; }
 	' bash "$PROJECT_ROOT/bin/glimwell-models.sh" "$BATS_TEST_TMPDIR/fake-bin/ollama" "$HF_SHA"
 	[ "$status" -eq 130 ] || { echo "$output"; return 1; }
 	[[ "$output" != *"NOT STOPPED"* ]] || return 1
-	[ "$(cat "$CALLS")" = "hf-download me/Interrupt-4bit $HF_SHA $HOME/Library/Caches/glimwell/models/hf/me--Interrupt-4bit
+	[ "$(cat "$CALLS")" = "hf-download me/Interrupt-4bit $HF_SHA $HOME/Library/Application Support/Glimwell/models/hf/me--Interrupt-4bit
 ollama create hf.co/me/interrupt-4bit-glimwell-check
 hf-verify hf.co/me/interrupt-4bit-glimwell-check
 ollama rm hf.co/me/interrupt-4bit-glimwell-check" ] || { cat "$CALLS"; return 1; }

@@ -524,13 +524,15 @@ func humanBytes(n int64) string {
 }
 
 // hfStagingRoot holds one folder per download (HF_STAGING in
-// bin/glimwell-models.sh). Tests replace it.
+// bin/glimwell-models.sh): ~/Library/Application Support/Glimwell/models/hf,
+// the folder the Glimwell app uses too. Not the cache folder, which clean
+// sweeps whole. Tests replace it.
 var hfStagingRoot = func() string {
-	dir, err := os.UserCacheDir()
+	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		return ""
 	}
-	return filepath.Join(dir, "glimwell", "models", "hf")
+	return filepath.Join(dir, "Glimwell", "models", "hf")
 }
 
 // checkStagingDir refuses any folder but a download's own one in the

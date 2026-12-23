@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -605,5 +606,18 @@ func TestHFEstimatesAndNames(t *testing.T) {
 		if got := (hfModel{Gated: gated}).open(); got != open {
 			t.Errorf("gated %v: open %v", gated, got)
 		}
+	}
+}
+
+// The download folder is the Glimwell app's too, and outside the cache
+// folder that clean sweeps whole.
+func TestStagingRootIsOutsideTheCache(t *testing.T) {
+	t.Setenv("HOME", "/Users/me")
+	root := hfStagingRoot()
+	if runtime.GOOS == "darwin" && root != "/Users/me/Library/Application Support/Glimwell/models/hf" {
+		t.Fatalf("staging root = %q", root)
+	}
+	if strings.Contains(root, "/Caches/") {
+		t.Fatalf("staging root %q is in a cache folder", root)
 	}
 }
