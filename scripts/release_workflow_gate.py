@@ -68,6 +68,7 @@ READS = {
         r"|^AGENTS\.md$"
         r"|^README_[^/]*\.md$"
         r"|^\.claude/rules/"
+        r"|^\.claude/references/"
         r"|^\.agents/"
     ),
     # tests/scripts.bats reads README, CONTRIBUTING and the release-notes skill,

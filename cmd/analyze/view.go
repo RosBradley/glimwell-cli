@@ -459,50 +459,19 @@ func (m model) viewContent() string {
 	b.Reset()
 	fmt.Fprintln(&b)
 	fmt.Fprintf(&b, "%s%s%s\n", colorGray, m.footerLine(), colorReset)
-	if m.deleteConfirm && m.deleteTarget != nil {
+	if lines := m.deleteConfirmLines(); len(lines) > 0 {
+		// The viewport keeps at least one list row. Even that can push the
+		// confirmation below the screen, so let it use the whole terminal.
+		if !m.deletePromptFits(lines) {
+			return "Esc cancel | Resize"
+		}
+		// glimwell: the list is held in body, so count its rows too.
+		if strings.Count(body, "\n")+strings.Count(b.String(), "\n")+1+len(lines) > m.height {
+			return strings.Join(lines, "\n")
+		}
 		fmt.Fprintln(&b)
-		var deleteCount int
-		var totalDeleteSize int64
-		deleteState := scanComplete
-		hasAppBundle := false
-		if m.showLargeFiles && len(m.largeMultiSelected) > 0 {
-			deleteCount = len(m.largeMultiSelected)
-			for path := range m.largeMultiSelected {
-				for _, file := range m.largeFiles {
-					if file.Path == path {
-						totalDeleteSize += file.Size
-						break
-					}
-				}
-			}
-		} else if !m.showLargeFiles && len(m.multiSelected) > 0 {
-			deleteCount = len(m.multiSelected)
-			totalDeleteSize, deleteState = m.selectedEntryMeasurement()
-			for _, entry := range m.entries {
-				if m.multiSelected[entry.Path] && isAppBundleEntry(entry) {
-					hasAppBundle = true
-					break
-				}
-			}
-		}
-
-		if deleteCount > 1 {
-			fmt.Fprintf(&b, "%sMove to Trash:%s %d items, %s  %sPress Enter to confirm  |  ESC cancel%s\n",
-				colorRed, colorReset,
-				deleteCount, measuredSizeLabel(totalDeleteSize, deleteState),
-				colorGray, colorReset)
-		} else {
-			fmt.Fprintf(&b, "%sMove to Trash:%s %s, %s  %sPress Enter to confirm  |  ESC cancel%s\n",
-				colorRed, colorReset,
-				m.entryDisplayName(*m.deleteTarget), measuredSizeLabel(m.deleteTarget.Size, m.deleteTarget.State),
-				colorGray, colorReset)
-		}
-		if deleteCount > 1 && hasAppBundle {
-			fmt.Fprintf(&b, "%sOnly the app bundle moves to Trash. Use glimwell uninstall <App> to also remove support files.%s\n",
-				colorYellow, colorReset)
-		} else if deleteCount <= 1 && isAppBundleEntry(*m.deleteTarget) {
-			fmt.Fprintf(&b, "%sApp bundle: only the bundle moves to Trash. Use %s to also remove its support files.%s\n",
-				colorYellow, uninstallCommandForApp(m.deleteTarget.Name), colorReset)
+		for _, line := range lines {
+			fmt.Fprintln(&b, line)
 		}
 	} else if lines := m.deleteNoticeLines(); len(lines) > 0 {
 		fmt.Fprintln(&b)
@@ -511,6 +480,82 @@ func (m model) viewContent() string {
 		}
 	}
 	return fillWindowHeight(body, b.String(), m.height) // glimwell
+}
+
+// A wide character needs two cells even on a line of its own.
+func (m model) deletePromptFits(lines []string) bool {
+	return m.width >= 2 && m.height > 0 && len(lines) <= m.height
+}
+
+// deleteConfirmLines formats the delete confirmation prompt (and any app
+// bundle hint) wrapped to the terminal width so listViewport reserves the
+// exact rows it takes on short or narrow terminals.
+func (m model) deleteConfirmLines() []string {
+	if !m.deleteConfirm || m.deleteTarget == nil || m.inOverviewMode() {
+		return nil
+	}
+	var deleteCount int
+	var totalDeleteSize int64
+	deleteState := scanComplete
+	hasAppBundle := false
+	if m.showLargeFiles && len(m.largeMultiSelected) > 0 {
+		deleteCount = len(m.largeMultiSelected)
+		for path := range m.largeMultiSelected {
+			for _, file := range m.largeFiles {
+				if file.Path == path {
+					totalDeleteSize += file.Size
+					break
+				}
+			}
+		}
+	} else if !m.showLargeFiles && len(m.multiSelected) > 0 {
+		deleteCount = len(m.multiSelected)
+		totalDeleteSize, deleteState = m.selectedEntryMeasurement()
+		for _, entry := range m.entries {
+			if m.multiSelected[entry.Path] && isAppBundleEntry(entry) {
+				hasAppBundle = true
+				break
+			}
+		}
+	}
+
+	var prompt string
+	if deleteCount > 1 {
+		prompt = fmt.Sprintf("%sMove to Trash:%s %d items, %s  %sPress Enter to confirm  |  ESC cancel%s",
+			colorRed, colorReset,
+			deleteCount, measuredSizeLabel(totalDeleteSize, deleteState),
+			colorGray, colorReset)
+	} else {
+		prompt = fmt.Sprintf("%sMove to Trash:%s %s, %s  %sPress Enter to confirm  |  ESC cancel%s",
+			colorRed, colorReset,
+			m.entryDisplayName(*m.deleteTarget), measuredSizeLabel(m.deleteTarget.Size, m.deleteTarget.State),
+			colorGray, colorReset)
+	}
+
+	var hint string
+	if deleteCount > 1 && hasAppBundle {
+		hint = fmt.Sprintf("%sOnly the app bundle moves to Trash. Use glimwell uninstall <App> to also remove support files.%s",
+			colorYellow, colorReset)
+	} else if deleteCount <= 1 && isAppBundleEntry(*m.deleteTarget) {
+		hint = fmt.Sprintf("%sApp bundle: only the bundle moves to Trash. Use %s to also remove its support files.%s",
+			colorYellow, uninstallCommandForApp(m.deleteTarget.Name), colorReset)
+	}
+
+	wrap := func(text string) []string {
+		if m.width > 0 {
+			text = ansi.Wrap(text, m.width, "/")
+			// A hyphen after a space that filled the row can land one cell
+			// past the edge. Keep it in the name and count the extra row.
+			text = ansi.Hardwrap(text, m.width, true)
+		}
+		return strings.Split(text, "\n")
+	}
+
+	lines := wrap(prompt)
+	if hint != "" {
+		lines = append(lines, wrap(hint)...)
+	}
+	return lines
 }
 
 // deleteNoticeLines wraps the Trash result notice to the terminal width. The
@@ -527,12 +572,21 @@ func (m model) deleteNoticeLines() []string {
 	return strings.Split(notice, "\n")
 }
 
-// listViewport is calculateViewport less the rows the delete notice takes, so
-// the notice does not push the header off the top of the screen.
+// listViewport is calculateViewport less the rows spent on active bottom
+// prompts (delete confirmation or notice) and filter bars, so short terminals
+// never push the confirmation line off-screen.
 func (m model) listViewport(isLargeFiles bool) int {
 	height := m.height
-	if lines := len(m.deleteNoticeLines()); lines > 0 && height > 0 {
-		height = max(height-lines-1, 1)
+	if height > 0 {
+		if lines := len(m.deleteConfirmLines()); lines > 0 {
+			height = max(height-lines-1, 1)
+		} else if lines := len(m.deleteNoticeLines()); lines > 0 {
+			height = max(height-lines-1, 1)
+		}
+		if (isLargeFiles && (m.largeFiltering || m.largeFilter != "")) ||
+			(!isLargeFiles && !m.inOverviewMode() && (m.entryFiltering || m.entryFilter != "")) {
+			height = max(height-2, 1)
+		}
 	}
 	return calculateViewport(height, isLargeFiles)
 }

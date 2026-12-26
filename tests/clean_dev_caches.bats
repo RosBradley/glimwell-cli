@@ -5108,6 +5108,81 @@ EOF
     [[ "$output" != *"UNEXPECTED_CLEAN"* ]]
 }
 
+@test "clean_playwright_mcp_caches asks only for the owning profile before each delete" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    rm -rf "$root"
+    for name in mcp-chrome-a mcp-chrome-b mcp-chrome-c; do
+        mkdir -p "$root/$name/Default/Cache"
+        touch "$root/$name/Default/Cache/one" "$root/$name/Default/Cache/two"
+    done
+    calls="$HOME/pw-mcp-pgrep-calls"
+    rm -f "$calls"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" CALLS="$calls" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+pgrep() { echo "$2" >> "$CALLS"; return 1; }
+safe_clean_guarded() {
+    local guard="$1" path
+    shift
+    for path in "${@:1:$#-1}"; do
+        : > "$CALLS"
+        "$guard" "$path" || return 75
+        echo "ALLOW:$path|$(wc -l < "$CALLS" | tr -d ' ')|$(cat "$CALLS")"
+    done
+}
+clean_playwright_mcp_caches
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ $(grep -c "^ALLOW:" <<< "$output") -eq 6 ]] || { echo "$output"; return 1; }
+    for name in mcp-chrome-a mcp-chrome-b mcp-chrome-c; do
+        [[ $(grep -c "^ALLOW:.*/$name/Default/Cache/.*|1|.*/$name(" <<< "$output") -eq 2 ]] || { echo "$output"; return 1; }
+    done
+}
+
+@test "clean_playwright_mcp_caches stops at a profile that started after the scan" {
+    root="$HOME/Library/Caches/ms-playwright-mcp"
+    rm -rf "$root"
+    for name in mcp-chrome-a mcp-chrome-b; do
+        mkdir -p "$root/$name/Default/Cache"
+        touch "$root/$name/Default/Cache/data"
+    done
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+note_activity() { :; }
+STARTED=false
+pgrep() { [[ "$STARTED" == "true" && "$2" == *"mcp-chrome-b"* ]]; }
+mole_defer_cleanup_family() { echo "DEFER:$1"; }
+safe_clean_guarded() {
+    local guard="$1" path
+    shift
+    STARTED=true
+    for path in "${@:1:$#-1}"; do
+        "$guard" "$path" || return 75
+        echo "ALLOW:$path"
+    done
+}
+clean_playwright_mcp_caches
+rc=0
+_MOLE_PLAYWRIGHT_MCP_PROFILES=("$HOME/Library/Caches/ms-playwright-mcp/mcp-chrome-b")
+_MOLE_DEV_GUARDED_PATH="$HOME/Library/Caches/ms-playwright-mcp/mcp-chrome-a/Default/Cache/data" \
+    playwright_mcp_profiles_process_state || rc=$?
+echo "UNLISTED:$rc"
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"ALLOW:$root/mcp-chrome-a/Default/Cache/data"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"ALLOW:$root/mcp-chrome-b/"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"DEFER:Playwright MCP"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"UNLISTED:2"* ]] || { echo "$output"; return 1; }
+}
+
 @test "clean_playwright_mcp_caches refuses linked profiles and cache leaves" {
     root="$HOME/Library/Caches/ms-playwright-mcp"
     outside="$HOME/pw-mcp-outside"
@@ -5254,6 +5329,7 @@ EOF
     mkdir -p "$h/work/app/.git" "$h/work/app/sub" "$h/work/app/.claude/worktrees/a" "$h/work/app/.codex/worktrees/b"
     mkdir -p "$h/clients/tool/.git" "$h/clients/tool/.codex/worktrees/c"
     mkdir -p "$h/threads/svc/.git" "$h/threads/svc/.claude/worktrees/d"
+    mkdir -p "$h/doubled/repo/.git" "$h/doubled/repo/.claude/worktrees/e"
     # Never looked at: a consent folder, Library, a dot folder, a link, a worktree's own .git file, a linked .claude.
     mkdir -p "$h/Documents/secret/.git" "$h/Documents/secret/.claude/worktrees/x"
     mkdir -p "$h/Library/proj/.git" "$h/Library/proj/.claude/worktrees/x"
@@ -5270,6 +5346,7 @@ EOF
   "$h/work/app/sub": {"allowedTools": []},
   "$h/work/app/.claude/worktrees/a/src": {},
   "$h/WORK/app": {},
+  "$h//doubled/repo": {},
   "$h/Documents/secret": {},
   "$h/Library/proj": {},
   "$h/.hidden/proj": {},
@@ -5289,7 +5366,8 @@ JSON
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
 source "$PROJECT_ROOT/lib/clean/user.sh"
-agent_worktree_containers | tr '\0' '\n'
+tr() { printf 'tr\n' >> "$HOME/tr.trace"; command tr "$@"; }
+agent_worktree_containers | command tr '\0' '\n'
 EOF
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
@@ -5298,8 +5376,10 @@ EOF
     local listed
     listed=$(printf '%s\n' "$output" | sed -e "s#^$physical/##" -e "s#^$h/##" | sort)
     local expected
-    expected=$(printf '%s\n' clients/tool/.codex/worktrees threads/svc/.claude/worktrees work/app/.claude/worktrees work/app/.codex/worktrees | sort)
+    expected=$(printf '%s\n' clients/tool/.codex/worktrees doubled/repo/.claude/worktrees threads/svc/.claude/worktrees work/app/.claude/worktrees work/app/.codex/worktrees | sort)
     [[ "$listed" == "$expected" ]] || { echo "listed:"; echo "$listed"; return 1; }
+    # Agents record thousands of folders: only the one with a repeated slash runs tr.
+    [[ "$(cat "$h/tr.trace")" == "tr" ]] || { echo "tr runs: $(wc -l < "$h/tr.trace")"; return 1; }
 }
 
 @test "agent_worktree_containers cuts a recorded worktree path only below HOME" {
@@ -7051,10 +7131,37 @@ EOF
 
 @test "shared stubs block host cache tools in child shells" {
     local tool
-    for tool in lsof pip3 uv docker; do
+    for tool in lsof pip3 uv docker pnpm corepack bun; do
         [ "$(type -P "$tool")" = "$BATS_FILE_TMPDIR/mole-unstubbed-bin/$tool" ]
-        run /bin/bash --noprofile --norc -c 'exec "$1" --version' _ "$tool"
+        run /bin/bash --noprofile --norc -c '"$1" --version' _ "$tool"
         [ "$status" -eq 97 ]
         [ "$output" = "UNSTUBBED $tool --version" ]
     done
+}
+
+@test "shared stubs isolate inherited package manager functions and PNPM_HOME" {
+    local startup="$BATS_TEST_TMPDIR/startup.bash"
+    cat > "$startup" <<'STARTUP'
+corepack() { echo host; }
+export PNPM_HOME="$HOME/host-pnpm"
+STARTUP
+    run env BATS_FILE_TMPDIR="$BATS_TEST_TMPDIR/fresh" BASH_ENV="$startup" \
+        PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+[[ "$(type -t corepack)" == function && "${PNPM_HOME:-}" == "$HOME/host-pnpm" ]] || { echo "startup fixture missing"; exit 1; }
+source "$PROJECT_ROOT/tests/helpers/common.bash"
+[[ -z "${PNPM_HOME+x}" ]] || { echo "inherited PNPM_HOME"; exit 1; }
+[[ "$(type -t corepack)" == file ]] || { echo "inherited corepack function"; exit 1; }
+/bin/bash --noprofile --norc -c '
+    [[ -z "${PNPM_HOME+x}" && "$(type -t corepack)" == file ]] || { echo "reloaded host startup"; exit 1; }
+'
+
+# A later load must preserve the fixture the test installed.
+corepack() { echo fixture; }
+PNPM_HOME="$HOME/test-pnpm"
+source "$PROJECT_ROOT/tests/helpers/common.bash"
+[[ "${PNPM_HOME:-}" == "$HOME/test-pnpm" ]] || { echo "lost test PNPM_HOME"; exit 1; }
+[[ "$(corepack)" == fixture ]]
+EOF
+    [[ "$status" -eq 0 ]] || { echo "$output"; return 1; }
 }

@@ -801,7 +801,8 @@ should_protect_path() {
             */library/caches/familycircle | */library/caches/familycircle/* | \
             */library/caches/com.apple.homekit | */library/caches/com.apple.homekit/* | \
             */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache | */library/caches/com.apple.workflowkit.backgroundshortcutrunner.shortcutssandboxcache/* | \
-            */library/caches/com.apple.siriactionsd.shortcutssandboxcache | */library/caches/com.apple.siriactionsd.shortcutssandboxcache/*)
+            */library/caches/com.apple.siriactionsd.shortcutssandboxcache | */library/caches/com.apple.siriactionsd.shortcutssandboxcache/* | \
+            */library/caches/com.apple.siri.*)
             return 0
             ;;
         # Google ID store and Clearcut queue. Deleting them while Gemini runs
@@ -1165,6 +1166,16 @@ is_path_whitelisted() {
                 if ((target_is_abs)); then
                     [[ "$check_pattern" == /* ]] || continue
                     if [[ "$pattern" == *\[* ]]; then
+                        # A folder literally named with brackets (e.g.
+                        # "<root>/[client] work/keep") must still protect its
+                        # parents and itself even when APFS letter case differs.
+                        local folded_literal_pattern
+                        mole_ascii_lowercase folded_literal_pattern "$check_pattern"
+                        if [[ "$folded_literal_pattern" == "$folded_target" ||
+                            "$folded_literal_pattern" == "$folded_target"/* ||
+                            "$folded_target" == "$folded_literal_pattern"/* ]]; then
+                            return 0
+                        fi
                         # Folders without a bracket expression ignore case, as
                         # in a plain entry. The plain folders before the first
                         # wildcard are compared as one prefix, so fold them and
@@ -1453,7 +1464,7 @@ find_vendor_nested_app_paths() {
         while IFS= read -r -d '' candidate; do
             parent_dir="${candidate%/*}"
             parent_base="${parent_dir##*/}"
-            parent_lower=$(_mole_uninstall_lower "$parent_base")
+            mole_ascii_lowercase parent_lower "$parent_base"
             parent_compact="${parent_lower//[ -]/}"
             # The bundle id's last word names the product only under the word
             # before it. Under the domain's folder that word may be another
@@ -1989,6 +2000,31 @@ JXA
     printf '%s\n' "$probe_out"
 }
 
+# Match a ~/Library/Preferences/ByHost/<bundle_id>.<HOST_ID>.plist file only
+# when its owner prefix before the trailing host UUID/MAC segment equals the
+# exact bundle ID (case-insensitively), preventing prefix overlap such as
+# com.x.app claiming com.x.app.ce.<UUID>.plist.
+_mole_byhost_plist_matches_bundle_id() {
+    local path="$1"
+    local bundle_id="$2"
+    [[ -n "$bundle_id" ]] || return 1
+    local base="${path##*/}"
+    [[ "$base" == *.plist ]] || return 1
+    local stem="${base%.plist}"
+    local host_suffix="${stem##*.}"
+    [[ "$host_suffix" != "$stem" ]] || return 1
+    local owner="${stem%.*}"
+    # Host identifier is a hardware UUID (or hex MAC / fixture hex id), never
+    # a product word such as "helper" or "pro".
+    if [[ ! "$host_suffix" =~ ^[0-9A-Fa-f-]+$ ]]; then
+        return 1
+    fi
+    local lower_owner lower_id
+    mole_ascii_lowercase lower_owner "$owner"
+    mole_ascii_lowercase lower_id "$bundle_id"
+    [[ "$lower_owner" == "$lower_id" ]]
+}
+
 find_app_files() {
     local bundle_id="$1"
     local app_name="$2"
@@ -2345,7 +2381,7 @@ find_app_files() {
                 return "$discovery_scan_rc"
             fi
             while IFS= read -r -d '' pref; do
-                if mole_name_starts_with_bundle_id_boundary "$pref" "$bundle_id"; then
+                if _mole_byhost_plist_matches_bundle_id "$pref" "$bundle_id"; then
                     files_to_clean+=("$pref")
                 fi
             done < "$discovery_scan_file"
@@ -2514,7 +2550,9 @@ find_app_files() {
                     return "$discovery_scan_rc"
                 fi
                 while IFS= read -r -d '' embedded_candidate; do
-                    files_to_clean+=("$embedded_candidate")
+                    if _mole_byhost_plist_matches_bundle_id "$embedded_candidate" "$embedded_id"; then
+                        files_to_clean+=("$embedded_candidate")
+                    fi
                 done < "$discovery_scan_file"
             fi
         done <<< "$embedded_ids_output"
@@ -3122,24 +3160,28 @@ find_app_system_files() {
         done
     fi
 
-    # System LaunchAgents/LaunchDaemons by name. These live under /Library and
-    # are removed with sudo, so mirror the (stricter) user-level guard above:
-    # require >=5 chars, skip generic collision words, and skip Apple's own
-    # plists. A short or generic app name must not match unrelated system agents.
-    if [[ ${#app_name} -ge 5 ]] && ! [[ "$app_name" =~ ^(${LAUNCH_AGENT_NAME_COMMON_WORDS})$ ]]; then
+    # System jobs are review-only. Keep helper substring matches literal and
+    # case-sensitive; only a whole label can differ in case (NetBird ships
+    # netbird.plist). A folded substring would also claim netbirdbackup.plist.
+    if [[ ${#app_name} -ge 5 ]] && ! _mole_uninstall_is_common_app_name "$app_name"; then
         for base in /Library/LaunchAgents /Library/LaunchDaemons; do
             [[ -d "$base" ]] || continue
             system_scan_rc=0
             _mole_uninstall_materialize_find0 "$system_scan_file" "$base" \
-                -maxdepth 1 -name "*$app_name*.plist" -print0 || system_scan_rc=$?
+                -maxdepth 1 -name '*.plist' -print0 || system_scan_rc=$?
             if [[ $system_scan_rc -ne 0 ]]; then
                 rm -f -- "$system_scan_file" 2> /dev/null || true # SAFE: exact tracked temp file created above
                 return "$system_scan_rc"
             fi
             while IFS= read -r -d '' plist; do
-                local plist_name
-                plist_name=$(basename "$plist")
-                [[ "$plist_name" =~ ^com\.apple\. ]] && continue
+                local plist_name="${plist##*/}" stem
+                [[ "$plist_name" == com.apple.* ]] && continue
+                stem="${plist_name%.plist}"
+                if [[ "$stem" != *"$app_name"* ]]; then
+                    [[ ${#stem} -eq ${#app_name} ]] || continue
+                    mole_ascii_lowercase stem "$stem"
+                    [[ "$stem" == "$lowercase_name" ]] || continue
+                fi
                 system_files+=("$plist")
             done < "$system_scan_file"
         done
@@ -3349,7 +3391,7 @@ find_app_receipt_files() {
                 fi
 
                 # Normalize path (remove duplicate slashes)
-                clean_path=$(tr -s "/" <<< "$clean_path")
+                [[ "$clean_path" != *"//"* ]] || clean_path=$(tr -s "/" <<< "$clean_path")
 
                 if receipt_payload_path_is_allowlisted "$clean_path" "$bundle_id" && [[ -e "$clean_path" ]]; then
                     # Skip top-level directories
@@ -3379,8 +3421,7 @@ find_app_receipt_files() {
 receipt_payload_path_is_allowlisted() {
     local clean_path="$1"
     local bundle_id="$2"
-    local base
-    base=$(basename "$clean_path")
+    local base="${clean_path##*/}"
 
     [[ -n "$clean_path" && -n "$bundle_id" ]] || return 1
     mole_is_reverse_dns_bundle_id "$bundle_id" || return 1

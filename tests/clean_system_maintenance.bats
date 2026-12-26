@@ -1426,6 +1426,59 @@ EOF
     printf "%s\n" "$output" | grep -Fxq "DRY=false BREW=130 RC=130 CANCEL=130 budget=120 bin= args=brew cleanup --prune=30" || { echo "$output"; return 1; }
 }
 
+@test "clean_homebrew stops on an interrupted autoremove preview but keeps advisory failures local" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" MOLE_CURRENT_COMMAND=clean \
+        /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/dev.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+snapshot_homebrew_active_links() { :; }
+restore_homebrew_active_links() { :; }
+note_activity() { :; }
+brew() { return 0; }
+later_step() { later=ran; }
+run_with_timeout() {
+    shift
+    if [[ "$*" == "brew autoremove --dry-run" ]]; then
+        printf 'timeout_bin=%s\n' "${MO_TIMEOUT_BIN-unset}" >> "$BREW_PREVIEW_TRACE"
+        return "$BREW_AUTOREMOVE_RC"
+    fi
+    "$@"
+}
+MO_TIMEOUT_BIN=/usr/bin/timeout
+BREW_PREVIEW_TRACE="$HOME/autoremove-interrupt.trace"
+for DRY_RUN in true false; do
+    for BREW_AUTOREMOVE_RC in 130 143 124 1 0; do
+        rm -f "$HOME/.cache/mole/brew_last_cleanup"
+        : > "$BREW_PREVIEW_TRACE"
+        MOLE_CLEAN_CANCEL_STATUS=0
+        MOLE_CLEAN_CANCEL_SOURCE=""
+        rc=0
+        clean_homebrew > /dev/null || rc=$?
+        # Even a caller that ignored the return code must not resume cleanup.
+        later=skipped
+        _run_developer_cleanup_step later_step || true
+        stamped=no
+        [[ -s "$HOME/.cache/mole/brew_last_cleanup" ]] && stamped=yes
+        printf 'dry=%s preview=%s rc=%s cancel=%s later=%s stamp=%s %s\n' \
+            "$DRY_RUN" "$BREW_AUTOREMOVE_RC" "$rc" "$MOLE_CLEAN_CANCEL_STATUS" "$later" "$stamped" "$(cat "$BREW_PREVIEW_TRACE")"
+    done
+done
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    for dry in true false; do
+        for rc in 130 143; do
+            grep -Fxq "dry=$dry preview=$rc rc=$rc cancel=$rc later=skipped stamp=no timeout_bin=" <<< "$output" || { echo "$output"; return 1; }
+        done
+        stamped=no
+        [[ $dry == false ]] && stamped=yes
+        for rc in 124 1 0; do
+            grep -Fxq "dry=$dry preview=$rc rc=0 cancel=0 later=ran stamp=$stamped timeout_bin=" <<< "$output" || { echo "$output"; return 1; }
+        done
+    done
+}
+
 @test "clean_homebrew prevents cleanup from implicitly autoremoving formulae" {
     run /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
@@ -3388,4 +3441,67 @@ report_system_cleanup_incomplete "Stale wallpaper downloads" 124
 BASH
     [ "$status" -eq 0 ]
     [ "$output" = "DEBUG:Stale wallpaper downloads timed out, cleanup may be partial" ] || { echo "$output"; return 1; }
+}
+
+@test "clean_homebrew propagates signals from active-link snapshot and restore" {
+    # Signal during snapshot must stop before running brew cleanup --prune=30.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+MOLE_CURRENT_COMMAND="clean"
+MOLE_CLEAN_CANCEL_STATUS=0
+DRY_RUN=false
+cleanup_called=0
+brew_cleanup_ran_recently() { return 1; }
+run_with_timeout() { shift; "$@"; }
+run_with_interruptible_timeout() { shift; "$@"; }
+brew() {
+    case "$*" in
+        "--prefix") return 130 ;;
+        "cleanup"*) cleanup_called=1; return 0 ;;
+    esac
+    return 0
+}
+clean_homebrew && rc=0 || rc=$?
+echo "RC=$rc CLEANUP=$cleanup_called CANCEL=${MOLE_CLEAN_CANCEL_STATUS:-}"
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=130 CLEANUP=0 CANCEL=130"* ]] || { echo "$output"; return 1; }
+
+    # Signal during restore after a successful cleanup must propagate 130.
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'BASH'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+source "$PROJECT_ROOT/lib/clean/brew.sh"
+MOLE_CURRENT_COMMAND="clean"
+MOLE_CLEAN_CANCEL_STATUS=0
+DRY_RUN=false
+prefix_dir="$HOME/brew-prefix"
+mkdir -p "$prefix_dir/bin" "$prefix_dir/Cellar/demo/1.0/bin"
+touch "$prefix_dir/Cellar/demo/1.0/bin/demo"
+ln -s "$prefix_dir/Cellar/demo/1.0/bin/demo" "$prefix_dir/bin/demo"
+prefix_calls_file="$HOME/brew-prefix-calls"
+: > "$prefix_calls_file"
+brew_cleanup_ran_recently() { return 1; }
+run_with_timeout() { shift; "$@"; }
+run_with_interruptible_timeout() { shift; "$@"; }
+brew() {
+    case "$*" in
+        "--prefix")
+            echo call >> "$prefix_calls_file"
+            [[ $(wc -l < "$prefix_calls_file" | tr -d ' ') -eq 1 ]] && { echo "$prefix_dir"; return 0; }
+            return 130
+            ;;
+        "--cellar") echo "$prefix_dir/Cellar"; return 0 ;;
+        "cleanup"*) return 0 ;;
+    esac
+    return 0
+}
+clean_homebrew && rc=0 || rc=$?
+prefix_calls=$(wc -l < "$prefix_calls_file" | tr -d ' ')
+echo "RC=$rc PREFIX_CALLS=$prefix_calls CANCEL=${MOLE_CLEAN_CANCEL_STATUS:-}"
+BASH
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"RC=130 PREFIX_CALLS=2 CANCEL=130"* ]] || { echo "$output"; return 1; }
 }

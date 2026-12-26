@@ -679,6 +679,8 @@ func TestViewDeleteConfirmShowsUninstallHintForAppBundle(t *testing.T) {
 	m := model{
 		path:          "/Applications",
 		entries:       []dirEntry{entry},
+		width:         120,
+		height:        24,
 		deleteConfirm: true,
 		deleteTarget:  &entry,
 	}
@@ -697,6 +699,8 @@ func TestViewDeleteConfirmNoHintForRegularDirectory(t *testing.T) {
 	m := model{
 		path:          "/tmp",
 		entries:       []dirEntry{entry},
+		width:         120,
+		height:        24,
 		deleteConfirm: true,
 		deleteTarget:  &entry,
 	}
@@ -714,6 +718,8 @@ func TestViewDeleteConfirmMultiSelectShowsGenericHint(t *testing.T) {
 		path:          "/Applications",
 		entries:       []dirEntry{app, cache},
 		multiSelected: map[string]bool{app.Path: true, cache.Path: true},
+		width:         120,
+		height:        24,
 		deleteConfirm: true,
 		deleteTarget:  &cache,
 	}
@@ -721,6 +727,195 @@ func TestViewDeleteConfirmMultiSelectShowsGenericHint(t *testing.T) {
 	view := m.View().Content
 	if !strings.Contains(view, "glimwell uninstall <App>") {
 		t.Fatalf("expected generic uninstall hint for multi-select containing an app bundle, got:\n%s", view)
+	}
+}
+
+func TestViewDeleteConfirmFitsInShortTerminal(t *testing.T) {
+	entries := make([]dirEntry, 15)
+	for i := range entries {
+		name := fmt.Sprintf("folder-%02d", i)
+		entries[i] = dirEntry{
+			Name:  name,
+			Path:  filepath.Join("/tmp/work", name),
+			Size:  int64((15 - i) * 1024),
+			IsDir: true,
+		}
+	}
+
+	assertFits := func(t *testing.T, view string, height int, wantSubstrings ...string) {
+		t.Helper()
+		rendered := strings.TrimSuffix(view, "\n")
+		lines := strings.Split(rendered, "\n")
+		if len(lines) > height {
+			t.Fatalf("rendered %d lines, exceeds terminal height %d:\n%s", len(lines), height, rendered)
+		}
+		visible := strings.Join(lines[:min(len(lines), height)], "\n")
+		for _, want := range wantSubstrings {
+			if !strings.Contains(visible, want) {
+				t.Fatalf("missing %q within %d-row viewport:\n%s", want, height, visible)
+			}
+		}
+	}
+
+	t.Run("directory 15 entries at 21 rows keeps confirm and bottom selection visible", func(t *testing.T) {
+		m := model{
+			path:          "/tmp/work",
+			width:         100,
+			height:        21,
+			entries:       entries,
+			entriesAll:    entries,
+			totalSize:     1 << 20,
+			selected:      14,
+			multiSelected: make(map[string]bool),
+		}
+
+		updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+		m = updated.(model)
+		if !m.deleteConfirm || m.deleteTarget == nil {
+			t.Fatalf("expected deleteConfirm active, got confirm=%v target=%v", m.deleteConfirm, m.deleteTarget)
+		}
+		assertFits(t, m.View().Content, 21, "Move to Trash:", "Press Enter to confirm", "folder-14")
+
+		updated, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+		m = updated.(model)
+		if m.deleteConfirm || m.offset != 0 {
+			t.Fatalf("expected esc to clear confirm and restore offset 0, got confirm=%v offset=%d", m.deleteConfirm, m.offset)
+		}
+	})
+
+	t.Run("app bundle hint fits at 21 rows", func(t *testing.T) {
+		apps := make([]dirEntry, 15)
+		copy(apps, entries)
+		apps[0] = dirEntry{Name: "Safari.app", Path: "/Applications/Safari.app", Size: 2048, IsDir: true}
+		m := model{
+			path:          "/Applications",
+			width:         100,
+			height:        21,
+			entries:       apps,
+			entriesAll:    apps,
+			totalSize:     1 << 20,
+			selected:      0,
+			multiSelected: make(map[string]bool),
+		}
+
+		updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+		m = updated.(model)
+		assertFits(t, m.View().Content, 21, "Press Enter to confirm", "glimwell uninstall Safari")
+	})
+
+	t.Run("filtered directory and large files view fit at 21 rows", func(t *testing.T) {
+		m := model{
+			path:          "/tmp/work",
+			width:         100,
+			height:        21,
+			entries:       entries,
+			entriesAll:    entries,
+			entryFilter:   "folder",
+			totalSize:     1 << 20,
+			selected:      14,
+			multiSelected: make(map[string]bool),
+		}
+		updated, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+		m = updated.(model)
+		assertFits(t, m.View().Content, 21, "Filter:", "Press Enter to confirm", "folder-14")
+
+		largeFiles := make([]fileEntry, 16)
+		for i := range largeFiles {
+			name := fmt.Sprintf("large-%02d.bin", i)
+			largeFiles[i] = fileEntry{
+				Name: name,
+				Path: filepath.Join("/tmp/work", name),
+				Size: int64((16 - i) << 20),
+			}
+		}
+		lm := model{
+			path:               "/tmp/work",
+			width:              100,
+			height:             21,
+			showLargeFiles:     true,
+			largeFiles:         largeFiles,
+			largeFilesAll:      largeFiles,
+			largeSelected:      15,
+			largeMultiSelected: make(map[string]bool),
+		}
+		updated, _ = lm.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+		lm = updated.(model)
+		assertFits(t, lm.View().Content, 21, "Press Enter to confirm", "large-15.bin")
+	})
+}
+
+func TestDeleteConfirmationAfterResize(t *testing.T) {
+	for _, top := range []bool{false, true} {
+		t.Run(fmt.Sprintf("top=%v", top), func(t *testing.T) {
+			entry := dirEntry{Name: "folder-00", Path: "/tmp/work/folder-00", Size: 10}
+			m := model{
+				path:           "/tmp/work",
+				width:          80,
+				height:         21,
+				showLargeFiles: top,
+				entries:        []dirEntry{entry},
+				entryFilter:    "folder",
+				largeFiles:     []fileEntry{{Name: entry.Name, Path: entry.Path, Size: entry.Size}},
+				largeFilter:    "folder",
+			}
+			next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+			next, _ = next.Update(tea.WindowSizeMsg{Width: 80, Height: 9})
+			view := next.View().Content
+			if strings.Count(view, "\n")+1 > 9 || !strings.Contains(view, entry.Name) || !strings.Contains(view, "Press Enter to confirm") {
+				t.Fatalf("filtered list displaced the confirmation:\n%s", view)
+			}
+			cancelled, cmd := next.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			if cmd != nil || cancelled.(model).deleteConfirm || !strings.Contains(cancelled.View().Content, "Filter:") {
+				t.Fatal("Esc did not return to the filtered listing")
+			}
+		})
+	}
+}
+
+func TestDeletePromptKeepsNameAtRightEdge(t *testing.T) {
+	const width = 50
+	// The space after "project" fills the row. The next hyphen needs its own cell.
+	name := "A quite long archive for a project - 2026.zip"
+	entry := dirEntry{Name: name, Path: filepath.Join("/tmp/work", name), Size: 10}
+	m := model{path: "/tmp/work", width: width, height: 6, entries: []dirEntry{entry}}
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+	var visible strings.Builder
+	for line := range strings.SplitSeq(next.View().Content, "\n") {
+		visible.WriteString(ansi.Truncate(ansi.Strip(line), width, ""))
+	}
+	compact := strings.Join(strings.Fields(visible.String()), "")
+	if !strings.Contains(compact, "project-2026.zip") || !strings.Contains(compact, "ESCcancel") {
+		t.Fatalf("clipped confirmation: %q", visible.String())
+	}
+}
+
+func TestDeleteWaitsForVisibleAppPrompt(t *testing.T) {
+	entry := dirEntry{Name: "Safari.app", Path: "/Applications/Safari.app", Size: 1, IsDir: true}
+	m := model{path: "/Applications", width: 80, height: 21, entries: []dirEntry{entry}}
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDelete})
+	for _, size := range []tea.WindowSizeMsg{{Width: 20, Height: 1}, {Width: 80}, {Height: 21}} {
+		next, _ = next.Update(size)
+		if size.Width > 0 && size.Height > 0 {
+			hint := ansi.Truncate(next.View().Content, size.Width, "")
+			if !strings.Contains(hint, "Esc") || !strings.Contains(hint, "Resize") {
+				t.Errorf("clipped hint: %q", hint)
+			}
+		}
+		after, cmd := next.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if cmd != nil || !after.(model).deleteConfirm || after.(model).deleting {
+			t.Fatalf("Enter accepted a hidden confirmation at %dx%d", size.Width, size.Height)
+		}
+		next = after
+	}
+	next, _ = next.Update(tea.WindowSizeMsg{Width: 80, Height: 6})
+	view := next.View().Content
+	if strings.Count(view, "\n")+1 > 6 || !strings.Contains(view, "Press Enter to confirm") || !strings.Contains(view, "glimwell uninstall Safari") {
+		t.Fatalf("missing confirmation or bundle warning:\n%s", view)
+	}
+	// Inspect the returned command without running it.
+	after, cmd := next.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cmd == nil || !after.(model).deleting {
+		t.Fatal("Enter did not accept the visible confirmation")
 	}
 }
 
@@ -1932,7 +2127,7 @@ func TestSpotlightConsumerStopsWhenScanIsCanceled(t *testing.T) {
 		spotlightQueryRunner = originalRunner
 	})
 
-	files, err := findLargeFilesWithSpotlight(ctx, root, 1)
+	files, err := findLargeFilesWithSpotlight(ctx, root, 1, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled Spotlight consumer, got %v", err)
 	}
@@ -1967,7 +2162,7 @@ func TestSpotlightKeepsEveryOutputLine(t *testing.T) {
 		spotlightQueryRunner = originalRunner
 	})
 
-	files, err := findLargeFilesWithSpotlight(context.Background(), root, 1)
+	files, err := findLargeFilesWithSpotlight(context.Background(), root, 1, nil)
 	if err != nil {
 		t.Fatalf("findLargeFilesWithSpotlight returned error: %v", err)
 	}
@@ -4255,6 +4450,28 @@ func TestOverviewPartialMeasurementKeepsBytesAndUnknownRows(t *testing.T) {
 	}
 }
 
+func TestOverviewPercentagesCountCoveredRowsOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	library := filepath.Join(home, "Library")
+	docker := filepath.Join(library, "Containers", "com.docker.docker", "Data")
+	m := model{path: "/", isOverview: true, width: 100, height: 24, scanState: scanComplete, entries: []dirEntry{
+		{Name: "Home", Path: home, IsDir: true, Size: 300, State: scanComplete},
+		{Name: "User Library", Path: library, IsDir: true, Size: 200, State: scanComplete},
+		{Name: "Docker Data", Path: docker, IsDir: true, Size: -1},
+	}}
+	updated, _ := m.Update(overviewSizeMsg{Path: docker, Size: 50})
+	m = updated.(model)
+	// Docker Data sits inside User Library, so it must not inflate the base
+	// the percentages are taken over (same rule as the JSON total_size).
+	if m.totalSize != 500 {
+		t.Fatalf("overview total = %d, want 500", m.totalSize)
+	}
+	if view := m.View().Content; !strings.Contains(view, "60.0%") || !strings.Contains(view, "10.0%") {
+		t.Fatalf("overview percentages not taken over 500 bytes:\n%s", view)
+	}
+}
+
 func TestOverviewMeasurementFailureStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -4875,6 +5092,7 @@ func TestTickLoopEntrypoints(t *testing.T) {
 		for _, running := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s running=%t", tc.name, running), func(t *testing.T) {
 				m := newTickLoopTestModel(t, false)
+				m.width, m.height = 100, 24
 				defer func() { m.cancelOverviewScans(nil); m.cancelBackgroundCacheWrites(nil) }()
 				tc.setup(&m)
 				m.tickRunning = running
@@ -5224,6 +5442,7 @@ func TestDeleteAfterRefreshCancelsLiveScanBeforeCacheInvalidation(t *testing.T) 
 	entry := dirEntry{Name: "file", Path: removed, Size: 4096}
 	result := scanResult{TotalSize: 4096, TotalFiles: 1, Entries: []dirEntry{entry}}
 	m := newModel(root, false)
+	m.width, m.height = 100, 24
 	m.scanning = false
 	m.entries, m.entriesAll = []dirEntry{entry}, []dirEntry{entry}
 

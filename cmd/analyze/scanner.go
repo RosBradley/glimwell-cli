@@ -590,19 +590,16 @@ scanChildren:
 		largeFiles[i] = heap.Pop(&largeFilesHeap).(fileEntry)
 	}
 
-	// Use Spotlight only when the walk found fewer than maxLargeFiles;
-	// findLargeFilesWithSpotlight returns at most maxLargeFiles items, so it
-	// can never replace a full largeFiles slice via len(spotlightFiles) > len(largeFiles).
+	// Spotlight can fill gaps in a short list, including files missing from
+	// a cached subtree. Keep the full-list fast path free of extra probes.
+	var matches []fileEntry
 	if useSpotlight && len(largeFiles) < maxLargeFiles {
-		spotlightFiles, _ := findLargeFilesWithSpotlight(ctx, root, spotlightMinFileSize)
+		matches, _ = findLargeFilesWithSpotlight(ctx, root, spotlightMinFileSize, &limiter.seen)
 		if err := ctx.Err(); err != nil {
 			return scanResult{}, err
 		}
-		if len(spotlightFiles) > len(largeFiles) {
-			largeFiles = spotlightFiles
-		}
 	}
-	sortFileEntriesBySize(largeFiles)
+	largeFiles = mergeSpotlightMatches(largeFiles, matches)
 
 	state := scanComplete
 	if incomplete.Load() {
@@ -837,8 +834,21 @@ func calculateDirSizeFastResultWithLimiter(ctx context.Context, root string, lim
 	}, failures.err()
 }
 
+// Each input has at most maxLargeFiles entries. The walk can reuse a cached
+// subtree, so prefer the fresh stat for a path returned by both sources.
+func mergeSpotlightMatches(walked, matches []fileEntry) []fileEntry {
+	for _, match := range matches {
+		if i := slices.IndexFunc(walked, func(f fileEntry) bool { return f.Path == match.Path }); i >= 0 {
+			walked[i] = match
+		} else {
+			walked = append(walked, match)
+		}
+	}
+	return topLargeFiles(walked)
+}
+
 // Use Spotlight (mdfind) to quickly find large files.
-func findLargeFilesWithSpotlight(ctx context.Context, root string, minSize int64) ([]fileEntry, error) {
+func findLargeFilesWithSpotlight(ctx context.Context, root string, minSize int64, seen *sync.Map) ([]fileEntry, error) {
 	// Validate root path.
 	if err := validatePath(root); err != nil {
 		return nil, nil
@@ -897,8 +907,12 @@ func findLargeFilesWithSpotlight(ctx context.Context, root string, minSize int64
 			continue
 		}
 
-		// Actual disk usage for sparse/cloud files.
-		actualSize := getActualFileSize(line, info)
+		// Spotlight matches logical length. Use the same allocated size and
+		// shared-file accounting as the walk before ranking candidates.
+		actualSize, _ := countableFileSize(line, info, seen)
+		if actualSize < minSize {
+			continue
+		}
 		candidate := fileEntry{
 			Name: filepath.Base(line),
 			Path: line,
@@ -968,7 +982,13 @@ func measureOverviewSizeWithPublication(ctx context.Context, path string, public
 	ctx, cancel := context.WithTimeout(ctx, overviewDuTimeout)
 	defer cancel()
 	ignoreNames := overviewIgnoreNamesForPath(path)
-	size, err := getDirectorySizeFromDuWithExcludeAndIgnores(ctx, path, excludePath, ignoreNames, overviewDuTimeout)
+	duIgnoreNames := ignoreNames
+	if excludePath != "" {
+		// Concurrent overview writes rename overview_sizes.json.*.tmp inside
+		// ~/.cache/mole/analyzer while Home's overview du walks ~/.cache.
+		duIgnoreNames = append(slices.Clone(ignoreNames), overviewCacheFile+".*.tmp")
+	}
+	size, err := getDirectorySizeFromDuWithExcludeAndIgnores(ctx, path, excludePath, duIgnoreNames, overviewDuTimeout)
 	if err != nil && (size == 0 || errors.Is(err, syscall.E2BIG)) && ctx.Err() == nil {
 		size, err = getDirectoryLogicalSizeWithExclude(ctx, path, excludePath, ignoreNames)
 	}
@@ -1067,15 +1087,28 @@ func runDuTargets(ctx context.Context, labelPath string, targets []string, ignor
 		output = output[strings.LastIndexByte(output, '\n')+1:]
 	}
 	fields := strings.Fields(output)
+	stderrBytes := stderr.Bytes()
 	if ctx.Err() != nil {
 		runErr = ctx.Err()
-	} else if runErr != nil && duReportedOnlyPermissionDenials(stderr.Bytes()) {
-		// du exits 1 for any unreadable descendant; its stderr is the
-		// only place that says whether every failure was a denial.
-		runErr = fmt.Errorf("%w: %w", runErr, fs.ErrPermission)
+	} else if runErr != nil {
+		// BSD du stats entries before applying -I, so a concurrent atomic
+		// cache rename inside ~/.cache/mole/analyzer still emits ENOENT on stderr.
+		var remaining int
+		var stripped bool
+		if home := os.Getenv("HOME"); home != "" {
+			stderrBytes, remaining, stripped = stripMoleCacheTempDuErrors(stderrBytes, filepath.Join(filepath.Clean(home), ".cache", "mole", "analyzer"))
+			if stripped && remaining == 0 && len(fields) > 0 && exitStatusCode(runErr) == 1 {
+				runErr = nil
+			}
+		}
+		if runErr != nil && duReportedOnlyPermissionDenials(stderrBytes) {
+			// du exits 1 for any unreadable descendant; its stderr is the
+			// only place that says whether every failure was a denial.
+			runErr = fmt.Errorf("%w: %w", runErr, fs.ErrPermission)
+		}
 	}
 	if runErr != nil && ctx.Err() == nil {
-		runErr = &duError{cause: runErr, reason: duDiagnosticReason(stderr.Bytes())}
+		runErr = &duError{cause: runErr, reason: duDiagnosticReason(stderrBytes)}
 	}
 	if len(fields) == 0 {
 		if runErr != nil {
@@ -1160,6 +1193,46 @@ func getDirectorySizeFromDuWithExcludeAndIgnores(ctx context.Context, path strin
 // duReportedOnlyPermissionDenials reports whether du's stderr holds at least
 // one diagnostic and every one is a permission denial. macOS strerror text is
 // not localized, so matching the suffix is stable.
+func exitStatusCode(err error) int {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode()
+	}
+	return -1
+}
+
+// stripMoleCacheTempDuErrors removes only ENOENT diagnostics for Mole's own
+// atomic cache temp files inside cacheDir, returning the filtered stderr, the
+// count of remaining non-empty diagnostic lines, and whether any line matched.
+func stripMoleCacheTempDuErrors(stderr []byte, cacheDir string) ([]byte, int, bool) {
+	if len(stderr) == 0 || cacheDir == "" {
+		return stderr, 0, false
+	}
+	const missingSuffix = ": No such file or directory"
+	var kept strings.Builder
+	remaining := 0
+	sawStripped := false
+	for raw := range strings.Lines(string(stderr)) {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "du: ") && strings.HasSuffix(line, missingSuffix) {
+			path := strings.TrimSuffix(strings.TrimPrefix(line, "du: "), missingSuffix)
+			if isMoleCacheTempFile(path, cacheDir) {
+				sawStripped = true
+				continue
+			}
+		}
+		kept.WriteString(line)
+		kept.WriteByte('\n')
+		remaining++
+	}
+	if !sawStripped {
+		return stderr, remaining, false
+	}
+	return []byte(kept.String()), remaining, true
+}
+
 func duReportedOnlyPermissionDenials(stderr []byte) bool {
 	found := false
 	for line := range strings.Lines(string(stderr)) {
@@ -1290,6 +1363,9 @@ func getDirectoryLogicalSizeWithExclude(ctx context.Context, path string, exclud
 			}
 			return nil
 		}
+		if excludePath != "" && isMoleCacheTempFile(p, filepath.Join(filepath.Dir(excludePath), ".cache", "mole", "analyzer")) {
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			failures.record(err)
@@ -1301,6 +1377,19 @@ func getDirectoryLogicalSizeWithExclude(ctx context.Context, path string, exclud
 	})
 	failures.record(err)
 	return total, failures.err()
+}
+
+func isMoleCacheTempFile(path, cacheDir string) bool {
+	if filepath.Dir(path) != cacheDir {
+		return false
+	}
+	name := filepath.Base(path)
+	for _, pattern := range []string{overviewCacheFile + ".*.tmp", "entry-*.tmp"} {
+		if matched, _ := filepath.Match(pattern, name); matched {
+			return true
+		}
+	}
+	return false
 }
 
 // Clone IDs are volume-local and separate from inode identities.

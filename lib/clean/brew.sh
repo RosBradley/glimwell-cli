@@ -131,12 +131,32 @@ brew_cleanup_ran_recently() {
     return 0
 }
 
+# Both cleanup modes only preview autoremove. Once brew owns the terminal
+# its exit status can be the only indication that the user pressed Ctrl-C.
 run_brew_autoremove_preview() {
-    local timeout_seconds="$1"
-    local preview_file="$2"
-
-    HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1 NONINTERACTIVE=1 \
-        run_with_timeout "$timeout_seconds" brew autoremove --dry-run > "$preview_file" 2>&1
+    local preview_file preview_rc=0
+    if preview_file=$(create_temp_file); then
+        if [[ -t 1 ]]; then MOLE_SPINNER_PREFIX="  " start_inline_spinner "Checking Homebrew dependencies..."; fi
+        HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_COLOR=1 NONINTERACTIVE=1 \
+            run_with_interruptible_timeout "${MOLE_TIMEOUT_PKG_LIST_SEC:-10}" brew autoremove --dry-run > "$preview_file" 2>&1 || preview_rc=$?
+        if [[ -t 1 ]]; then stop_inline_spinner; fi
+    else
+        preview_rc=$?
+    fi
+    if mole_rc_signal "$preview_rc"; then
+        _mole_record_clean_cancellation "$preview_rc" "Homebrew autoremove preview"
+        return "$preview_rc"
+    elif mole_rc_timeout "$preview_rc"; then
+        echo -e "  ${GRAY}${ICON_WARNING}${NC} Autoremove preview timed out · run ${GRAY}brew autoremove --dry-run${NC} manually"
+        note_activity
+    elif [[ $preview_rc -ne 0 ]]; then
+        [[ "${DRY_RUN:-false}" == "true" ]] && return 0
+        echo -e "  ${GRAY}${ICON_WARNING}${NC} Autoremove preview failed · run ${GRAY}brew autoremove --dry-run${NC} manually"
+        note_activity
+    elif brew_autoremove_preview_has_items "$preview_file"; then
+        show_brew_autoremove_preview "$preview_file"
+        note_activity
+    fi
 }
 
 # Resolve an existing path through any symlink chain without requiring GNU
@@ -194,11 +214,20 @@ snapshot_homebrew_active_links() {
     BREW_ACTIVE_PREFIX=""
     BREW_ACTIVE_CELLAR=""
 
-    local prefix cellar
+    local prefix="" cellar=""
+    local prefix_rc=0 cellar_rc=0
     prefix=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
-        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --prefix 2> /dev/null) || return 0
+        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --prefix 2> /dev/null) || prefix_rc=$?
+    if mole_rc_signal "$prefix_rc"; then
+        return "$prefix_rc"
+    fi
+    [[ $prefix_rc -eq 0 ]] || return 0
     cellar=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
-        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --cellar 2> /dev/null) || return 0
+        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --cellar 2> /dev/null) || cellar_rc=$?
+    if mole_rc_signal "$cellar_rc"; then
+        return "$cellar_rc"
+    fi
+    [[ $cellar_rc -eq 0 ]] || return 0
     [[ "$prefix" == /* && "$cellar" == /* && -d "$prefix" && -d "$cellar" ]] || return 0
     prefix=$(cd "$prefix" 2> /dev/null && pwd -P) || return 0
     cellar=$(cd "$cellar" 2> /dev/null && pwd -P) || return 0
@@ -240,11 +269,20 @@ snapshot_homebrew_active_links() {
 restore_homebrew_active_links() {
     [[ ${#BREW_ACTIVE_LINK_PATHS[@]} -gt 0 ]] || return 0
 
-    local prefix cellar
+    local prefix="" cellar=""
+    local prefix_rc=0 cellar_rc=0
     prefix=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
-        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --prefix 2> /dev/null) || return 0
+        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --prefix 2> /dev/null) || prefix_rc=$?
+    if mole_rc_signal "$prefix_rc"; then
+        return "$prefix_rc"
+    fi
+    [[ $prefix_rc -eq 0 ]] || return 0
     cellar=$(HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 \
-        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --cellar 2> /dev/null) || return 0
+        run_with_timeout "$MOLE_TIMEOUT_PKG_LIST_SEC" brew --cellar 2> /dev/null) || cellar_rc=$?
+    if mole_rc_signal "$cellar_rc"; then
+        return "$cellar_rc"
+    fi
+    [[ $cellar_rc -eq 0 ]] || return 0
     [[ "$prefix" == /* && "$cellar" == /* && -d "$prefix" && -d "$cellar" ]] || return 0
     prefix=$(cd "$prefix" 2> /dev/null && pwd -P) || return 0
     cellar=$(cd "$cellar" 2> /dev/null && pwd -P) || return 0
@@ -322,7 +360,6 @@ clean_homebrew() {
     # of it the cabal_cache a source build left). It gets the 120s mo update
     # gives brew, interruptible so Ctrl-C need not wait that out (#2121).
     local cleanup_timeout=120
-    local autoremove_preview_timeout="${MOLE_TIMEOUT_PKG_LIST_SEC:-10}"
     local brew_cache_file="${HOME}/.cache/mole/brew_last_cleanup"
     if [[ "${DRY_RUN:-false}" == "true" ]]; then
         # Check if Homebrew cache is whitelisted
@@ -353,17 +390,7 @@ clean_homebrew() {
                     note_activity
                 fi
                 # Autoremove sits after the window check in the real run too.
-                local dry_run_autoremove_file
-                dry_run_autoremove_file=$(create_temp_file)
-                local dry_run_autoremove_exit=0
-                if [[ -t 1 ]]; then MOLE_SPINNER_PREFIX="  " start_inline_spinner "Checking Homebrew dependencies..."; fi
-                run_brew_autoremove_preview "$autoremove_preview_timeout" "$dry_run_autoremove_file" || dry_run_autoremove_exit=$?
-                if [[ -t 1 ]]; then stop_inline_spinner; fi
-                if [[ $dry_run_autoremove_exit -eq 0 ]] && brew_autoremove_preview_has_items "$dry_run_autoremove_file"; then
-                    show_brew_autoremove_preview "$dry_run_autoremove_file"
-                elif mole_rc_timeout "$dry_run_autoremove_exit"; then
-                    echo -e "  ${GRAY}${ICON_WARNING}${NC} Autoremove preview timed out · run ${GRAY}brew autoremove --dry-run${NC} manually"
-                fi
+                run_brew_autoremove_preview || return $?
             fi
         fi
         return 0
@@ -384,19 +411,31 @@ clean_homebrew() {
     local brew_tmp_file
     local brew_exit=0
     brew_tmp_file=$(create_temp_file)
-    snapshot_homebrew_active_links || true
+    local snap_rc=0
+    snapshot_homebrew_active_links || snap_rc=$?
+    if mole_rc_signal "$snap_rc"; then
+        debug_log "Homebrew cleanup: link snapshot interrupted (exit $snap_rc)"
+        _mole_record_clean_cancellation "$snap_rc" "Homebrew cleanup"
+        return "$snap_rc"
+    fi
     if [[ -t 1 ]]; then MOLE_SPINNER_PREFIX="  " start_inline_spinner "Homebrew cleanup..."; fi
     # No color, as in the preview: HOMEBREW_COLOR colors even redirected
     # output, and the summary line is read back from this file.
     HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1 HOMEBREW_NO_COLOR=1 NONINTERACTIVE=1 \
         run_with_interruptible_timeout "$cleanup_timeout" brew cleanup --prune=30 > "$brew_tmp_file" 2>&1 || brew_exit=$?
     if [[ -t 1 ]]; then stop_inline_spinner; fi
-    restore_homebrew_active_links
+    local restore_rc=0
+    restore_homebrew_active_links || restore_rc=$?
     if mole_rc_signal "$brew_exit"; then
         # Ctrl-C while brew holds the terminal reaches only the child.
         debug_log "Homebrew cleanup: owner command interrupted (exit $brew_exit)"
         _mole_record_clean_cancellation "$brew_exit" "Homebrew cleanup"
         return "$brew_exit"
+    fi
+    if mole_rc_signal "$restore_rc"; then
+        debug_log "Homebrew cleanup: link restore interrupted (exit $restore_rc)"
+        _mole_record_clean_cancellation "$restore_rc" "Homebrew cleanup"
+        return "$restore_rc"
     fi
 
     local brew_success=false
@@ -437,23 +476,7 @@ clean_homebrew() {
         echo -e "  ${GRAY}${ICON_WARNING}${NC} Homebrew cleanup timed out · run ${GRAY}brew cleanup${NC} manually"
         note_activity
     fi
-    local autoremove_preview_file
-    autoremove_preview_file=$(create_temp_file)
-    local autoremove_preview_exit=0
-    if [[ -t 1 ]]; then MOLE_SPINNER_PREFIX="  " start_inline_spinner "Checking Homebrew dependencies..."; fi
-    run_brew_autoremove_preview "$autoremove_preview_timeout" "$autoremove_preview_file" || autoremove_preview_exit=$?
-    if [[ -t 1 ]]; then stop_inline_spinner; fi
-    if mole_rc_timeout "$autoremove_preview_exit"; then
-        echo -e "  ${GRAY}${ICON_WARNING}${NC} Autoremove preview timed out · run ${GRAY}brew autoremove --dry-run${NC} manually"
-        # Keep the manual-action guidance visible past the idle-section erase.
-        note_activity
-    elif [[ $autoremove_preview_exit -ne 0 ]]; then
-        echo -e "  ${GRAY}${ICON_WARNING}${NC} Autoremove preview failed · run ${GRAY}brew autoremove --dry-run${NC} manually"
-        note_activity
-    elif brew_autoremove_preview_has_items "$autoremove_preview_file"; then
-        show_brew_autoremove_preview "$autoremove_preview_file"
-        note_activity
-    fi
+    run_brew_autoremove_preview || return $?
     # Stamp only a finished cleanup; a timed-out one resumes on the next run.
     if [[ "$brew_success" == "true" ]]; then
         ensure_user_file "$brew_cache_file"

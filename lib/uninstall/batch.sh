@@ -32,6 +32,14 @@ is_uninstall_dry_run() {
     [[ "${MOLE_DRY_RUN:-0}" == "1" ]]
 }
 
+# Printed when a dry run starts and again after each clear before the
+# confirmation prompt, which reads the same in both modes.
+uninstall_show_dry_run_notice() {
+    is_uninstall_dry_run || return 0
+    echo -e "${YELLOW}${ICON_DRY_RUN} DRY RUN MODE${NC}, No app files or settings will be modified"
+    printf '\n'
+}
+
 # High-performance sensitive data detection (pure Bash, no subprocess)
 # Faster than grep for batch operations, especially when processing many apps
 has_sensitive_data() {
@@ -189,12 +197,65 @@ _uninstall_background_job_loaded() {
     return 1
 }
 
-# Emit the names of successfully-uninstalled apps that still have a background
-# job loaded in launchd, meaning the bootout was missed or failed and the user
-# must toggle it off manually. Deliberately does NOT consult sfltool dumpbtm:
-# unprivileged dumpbtm pops the macOS "sfltool wants to make changes"
-# admin-password dialog on every uninstall batch, and registered-but-unloaded
-# BTM records are by-design residue macOS clears at next login.
+# A matching filename is only a review hint. Suggest a manual bootout only
+# when launchd reports that exact plist and a program inside the removed app.
+# Keep the original program path: it may be a surviving installer symlink.
+_uninstall_collect_daemon_guidance() {
+    local app_path="$1" encoded="$2" app_name="$3"
+    [[ -n "$encoded" && "$app_path" == /*.app ]] || return 0
+    [[ "${MOLE_TEST_MODE:-0}" != 1 && "${MOLE_TEST_NO_AUTH:-0}" != 1 ]] || return 0
+
+    local LC_ALL=C
+    local plist label job line source_path program resolved timeout display_name display_link
+    local deadline=$((SECONDS + MOLE_TIMEOUT_QUICK_DETECT_SEC))
+    while IFS= read -r plist; do
+        [[ "${plist%/*}" == /Library/LaunchDaemons && "$plist" == *.plist ]] || continue
+        label="${plist##*/}"
+        label="${label%.plist}"
+        [[ "$label" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && "$label" != com.apple.* ]] || continue
+        timeout=$(_mole_timeout_with_deadline "$MOLE_TIMEOUT_QUICK_DETECT_SEC" "$deadline") || break
+        job=$(run_with_timeout "$timeout" launchctl print "system/$label" 2> /dev/null) || continue
+        source_path=""
+        program=""
+        # Do not suggest a privileged command from ambiguous launchctl output.
+        while IFS= read -r line; do
+            case "$line" in
+                $'\tpath = '*)
+                    [[ -z "$source_path" ]] || continue 2
+                    source_path="${line#*= }"
+                    [[ "$source_path" == "$plist" ]] || continue 2
+                    ;;
+                $'\tprogram = '*)
+                    [[ -z "$program" ]] || continue 2
+                    program="${line#*= }"
+                    [[ "$program" == /* ]] || continue 2
+                    ;;
+            esac
+        done <<< "$job"
+        [[ -n "$source_path" && -n "$program" ]] || continue
+        resolved=$(mole_resolve_link_chain "$program" 2> /dev/null) || continue
+        [[ "$resolved" == "$app_path"/* && ! "$resolved" =~ (^|/)\.\.(/|$) ]] || continue
+        _mole_expected_path_absent "$app_path" || continue
+
+        # Only the validated label enters the command. Summary lines use
+        # echo -e, so keep backslashes in app names and link paths literal.
+        display_name=$(_uninstall_display_text "$app_name")
+        daemon_guidance+=("${ICON_REVIEW} To unload the remaining system service for ${YELLOW}${display_name//\\/\\\\}${NC}:")
+        daemon_guidance+=("  sudo launchctl bootout system/$label")
+        if [[ ${#review_only_system_leftovers[@]} -gt 0 ]] && mole_identity_in_list "$plist" "${review_only_system_leftovers[@]}"; then
+            daemon_guidance+=("  Plist: $plist")
+        fi
+        if [[ -L "$program" ]]; then
+            display_link=$(_uninstall_display_text "$program")
+            daemon_guidance+=("  Symlink: ${display_link//\\/\\\\}")
+        fi
+    done <<< "$(decode_file_list "$encoded" "${app_path##*/}")"
+}
+
+# Collect GUI warnings and system service guidance separately in the caller's
+# arrays: the same app can leave both kinds of job loaded. Avoid sfltool
+# dumpbtm: it prompts for an admin password and includes unloaded BTM records
+# that macOS clears at next login.
 # Args: <app_detail>... -- <success_path>...
 # app_detail follows the pipe-encoded shape used inside batch_uninstall_applications.
 _uninstall_match_loaded_background_items() {
@@ -239,8 +300,9 @@ _uninstall_match_loaded_background_items() {
         local helper_ids
         helper_ids=$(decode_bundle_id_list "${enc_helpers:-}" "$app_name")
         if _uninstall_background_job_loaded "$bundle_id" "$helper_ids"; then
-            printf '%s\n' "$app_name"
+            background_items_warning_apps+=("$app_name")
         fi
+        _uninstall_collect_daemon_guidance "$app_path" "${_encoded_review_system:-}" "$app_name"
     done
 }
 
@@ -2818,7 +2880,10 @@ _batch_preview_and_confirm() {
                 # The picker restores the screen it left, preview and prompt
                 # included; start the redrawn plan on a clear screen so the
                 # stale one is not left above it.
-                [[ ! -t 1 ]] || clear_screen
+                if [[ -t 1 ]]; then
+                    clear_screen
+                    uninstall_show_dry_run_notice
+                fi
                 continue
                 ;;
             "" | $'\n' | $'\r' | y | Y)
@@ -3473,7 +3538,7 @@ _batch_execute_removals() {
 # Reads:  success_count, failed_count, failed_items, success_items,
 #         total_size_freed, system_extension_warning_apps,
 #         review_only_system_leftovers,
-#         background_items_warning_apps, running_at_uninstall_apps
+#         background_items_warning_apps, daemon_guidance, running_at_uninstall_apps
 _batch_render_summary() {
     # Summary
     local freed_display
@@ -3621,6 +3686,10 @@ _batch_render_summary() {
         done
 
         summary_details+=("${ICON_REVIEW} Background item still running for ${YELLOW}${bg_list}${NC}, turn it off in ${GRAY}System Settings > Login Items & Extensions${NC}")
+    fi
+
+    if [[ ${#daemon_guidance[@]} -gt 0 ]]; then
+        summary_details+=("${daemon_guidance[@]}")
     fi
 
     if [[ ${#running_at_uninstall_apps[@]} -gt 0 ]]; then
@@ -3856,12 +3925,9 @@ batch_uninstall_applications() {
     # records, so we only detect + warn. Detection is launchctl-only: it needs
     # no privileges, while sfltool dumpbtm pops the macOS "sfltool wants to
     # make changes" admin-password dialog on every batch.
-    local -a background_items_warning_apps=()
+    local -a background_items_warning_apps=() daemon_guidance=()
     if [[ ${#success_items[@]} -gt 0 ]] && ! is_uninstall_dry_run; then
-        local _bg_line
-        while IFS= read -r _bg_line; do
-            [[ -n "$_bg_line" ]] && background_items_warning_apps+=("$_bg_line")
-        done < <(_uninstall_match_loaded_background_items "${app_details[@]}" -- "${success_items[@]}")
+        _uninstall_match_loaded_background_items "${app_details[@]}" -- "${success_items[@]}"
     fi
 
     _batch_render_summary

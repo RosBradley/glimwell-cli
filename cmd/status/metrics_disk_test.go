@@ -625,6 +625,8 @@ func TestCollectDisksReadsDiskutilPlistOncePerVolume(t *testing.T) {
 	const rawFree = uint64(700) << 30                // 700 GiB
 	const rawUsed = rawTotal - rawFree               // ~1.3 TiB
 	const correctedUsed = plistTotal - containerFree // 424 GiB
+	const fallbackUsed = 324 << 30
+	const fallbackPercent = 31.640625
 	const mountpoint = "/Volumes/Correction"
 
 	diskPartitionsFunc = func(bool) ([]disk.PartitionStat, error) {
@@ -647,6 +649,9 @@ func TestCollectDisksReadsDiskutilPlistOncePerVolume(t *testing.T) {
 		for _, arg := range args {
 			if arg == "-plist" {
 				plistCalls++
+				if plistCalls == 2 {
+					return "", context.DeadlineExceeded
+				}
 			}
 		}
 		return `<plist><dict>
@@ -655,15 +660,16 @@ func TestCollectDisksReadsDiskutilPlistOncePerVolume(t *testing.T) {
 </dict></plist>`, nil
 	}
 
-	got, err := collectDisks()
+	var totals diskTotalCache
+	got, err := collectDisksWith(&totals)
 	if err != nil {
-		t.Fatalf("collectDisks() error = %v", err)
+		t.Fatalf("collectDisksWith() error = %v", err)
 	}
 	if plistCalls != 1 {
-		t.Fatalf("collectDisks() ran %d `diskutil info -plist` probes for one volume, want 1", plistCalls)
+		t.Fatalf("collectDisksWith() ran %d `diskutil info -plist` probes for one volume, want 1", plistCalls)
 	}
 	if len(got) != 1 {
-		t.Fatalf("collectDisks() returned %d disks, want 1: %#v", len(got), got)
+		t.Fatalf("collectDisksWith() returned %d disks, want 1: %#v", len(got), got)
 	}
 	if got[0].Total != plistTotal {
 		t.Fatalf("Total = %d, want corrected %d", got[0].Total, plistTotal)
@@ -671,6 +677,50 @@ func TestCollectDisksReadsDiskutilPlistOncePerVolume(t *testing.T) {
 	if got[0].Used != correctedUsed || got[0].Purgeable != 0 {
 		t.Fatalf("Used/Purgeable = %d/%d, want %d/0", got[0].Used, got[0].Purgeable, correctedUsed)
 	}
+
+	// The total stays cached even if this pass cannot read container free
+	// space. Use the 700 GiB that statfs still reports free on the 1 TiB disk.
+	got, err = collectDisksWith(&totals)
+	if err != nil || len(got) != 1 || plistCalls != 2 {
+		t.Fatalf("second pass: disks = %#v, error = %v, plist calls = %d", got, err, plistCalls)
+	}
+	if d := got[0]; d.Total != plistTotal || d.Used != fallbackUsed || d.UsedPercent != fallbackPercent || d.Purgeable != 0 {
+		t.Fatalf("after diskutil timeout: got %#v, want 324 GiB used of 1 TiB (31.640625%%), no purgeable space", d)
+	}
+
+	got, err = collectDisksWith(&totals)
+	if err != nil || len(got) != 1 || plistCalls != 3 || got[0].Used != correctedUsed {
+		t.Fatalf("after diskutil recovery: disks = %#v, error = %v, plist calls = %d", got, err, plistCalls)
+	}
+}
+
+func TestDiskIORatesTrackEachDevice(t *testing.T) {
+	counter := func(read, write uint64) disk.IOCountersStat {
+		return disk.IOCountersStat{ReadBytes: read << 20, WriteBytes: write << 20}
+	}
+	var c Collector
+	now := time.Unix(100, 0)
+	check := func(counters map[string]disk.IOCountersStat, read, write float64) {
+		t.Helper()
+		got := c.diskIORates(now, counters)
+		if got.ReadRate != read || got.WriteRate != write {
+			t.Errorf("disk IO at %v = %+v, want read %g, write %g MiB/s", now, got, read, write)
+		}
+		now = now.Add(2 * time.Second)
+	}
+
+	check(map[string]disk.IOCountersStat{"disk0": counter(100, 200)}, 0, 0)
+	// A new disk contributes nothing until it has two samples.
+	check(map[string]disk.IOCountersStat{"disk0": counter(102, 204), "disk1": counter(8192, 4096)}, 1, 2)
+	check(map[string]disk.IOCountersStat{"disk0": counter(104, 208), "disk1": counter(8196, 4102)}, 3, 5)
+	// Removing and reconnecting it must not distort disk0's rates.
+	check(map[string]disk.IOCountersStat{"disk0": counter(106, 212)}, 1, 2)
+	check(map[string]disk.IOCountersStat{"disk0": counter(108, 216), "disk1": counter(9000, 8000)}, 1, 2)
+	// A reset affects only that counter on that disk.
+	check(map[string]disk.IOCountersStat{"disk0": counter(110, 0), "disk1": counter(0, 8006)}, 1, 3)
+	check(map[string]disk.IOCountersStat{"disk0": counter(112, 4), "disk1": counter(6, 8008)}, 4, 3)
+	check(map[string]disk.IOCountersStat{}, 0, 0)
+	check(map[string]disk.IOCountersStat{"disk1": counter(10000, 9000)}, 0, 0)
 }
 
 func TestCounterDeltaClampsCounterReset(t *testing.T) {
@@ -679,6 +729,43 @@ func TestCounterDeltaClampsCounterReset(t *testing.T) {
 	}
 	if got := counterDelta(10, 100); got != 0 {
 		t.Fatalf("counterDelta reset = %d, want 0", got)
+	}
+}
+
+func TestAPFSUsageWithCorrectedTotal(t *testing.T) {
+	origRun, origExists := runCmd, commandExists
+	t.Cleanup(func() { runCmd, commandExists = origRun, origExists })
+	commandExists = func(name string) bool { return name == "diskutil" }
+
+	// All sizes are in GiB. The reported total is 1024 GiB.
+	const missing = -1
+	for _, tc := range []struct {
+		name             string
+		rawUsed, rawFree uint64
+		containerFree    int64
+		wantUsed         uint64
+	}{
+		{"used fits but comes from a larger total", 836, 700, missing, 324},
+		{"all space free", 1024, 1024, missing, 0},
+		{"statfs free exceeds capacity", 1023, 1025, missing, 0},
+		{"container free equals capacity", 1348, 700, 1024, 0},
+		{"container free exceeds capacity", 1348, 700, 1025, 324},
+		{"container agrees with used", 836, 700, 188, 836},
+		{"container within one GiB", 836, 700, 189, 836},
+		{"full container with impossible used", 1025, 1023, 0, 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runCmd = func(context.Context, string, ...string) (string, error) {
+				if tc.containerFree == missing {
+					return "<dict/>", nil
+				}
+				return fmt.Sprintf("<dict><key>APFSContainerFree</key><integer>%d</integer></dict>", tc.containerFree<<30), nil
+			}
+			used, pct, purgeable := correctAPFSDiskUsage("/Volumes/Data", 1<<40, tc.rawUsed<<30, tc.rawFree<<30)
+			if used != tc.wantUsed<<30 || pct != float64(tc.wantUsed)*100/1024 || purgeable != 0 {
+				t.Errorf("got %d bytes, %g%%, %d purgeable, want %d GiB used of 1 TiB and no purgeable space", used, pct, purgeable, tc.wantUsed)
+			}
+		})
 	}
 }
 
@@ -755,6 +842,51 @@ func TestCorrectAPFSDiskUsageReportsFinderPurgeable(t *testing.T) {
 	if purgeable != uint64(141000000000) {
 		t.Fatalf("purgeable = %d, want %d", purgeable, uint64(141000000000))
 	}
+}
+
+func TestAPFSFinderFailureKeepsFallbackUntilRetry(t *testing.T) {
+	t.Setenv("MOLE_TEST_MODE", "")
+	t.Setenv("MOLE_TEST_NO_AUTH", "")
+	origRun, origExists := runCmd, commandExists
+	oldAt, oldFree, oldTotal := finderDiskCachedAt, finderDiskFree, finderDiskTotal
+	t.Cleanup(func() {
+		runCmd, commandExists = origRun, origExists
+		finderDiskCachedAt, finderDiskFree, finderDiskTotal = oldAt, oldFree, oldTotal
+	})
+	finderDiskCachedAt = time.Time{}
+	commandExists = func(name string) bool { return name == "osascript" || name == "diskutil" }
+	calls := 0
+	runCmd = func(_ context.Context, name string, _ ...string) (string, error) {
+		if name == "diskutil" {
+			return "<dict><key>APFSContainerFree</key><integer>25000000000</integer></dict>", nil
+		}
+		calls++
+		if calls == 2 {
+			return "", context.DeadlineExceeded
+		}
+		return "40000000000, 100000000000", nil
+	}
+
+	check := func(wantUsed, wantPurgeable uint64, wantCalls int) {
+		t.Helper()
+		used, _, purgeable := correctAPFSDiskUsage("/", 100e9, 90e9, 10e9)
+		if used != wantUsed || purgeable != wantPurgeable || calls != wantCalls {
+			t.Fatalf("got %d used, %d purgeable, %d Finder calls, want %d, %d, %d",
+				used, purgeable, calls, wantUsed, wantPurgeable, wantCalls)
+		}
+	}
+	check(60e9, 30e9, 1)
+	finderDiskCachedAt = time.Now().Add(-diskCacheTTL)
+	check(75e9, 0, 2) // Timeout falls back to diskutil.
+	check(75e9, 0, 2) // Backoff must not revive the expired sample.
+	commandExists = func(name string) bool { return name == "osascript" }
+	check(90e9, 0, 2) // Without diskutil, use raw statfs.
+	if _, _, err := getFinderStartupDiskFreeBytes(); err == nil {
+		t.Fatal("cached failure reported as a successful Finder reading")
+	}
+	finderDiskCachedAt = time.Now().Add(-diskCacheTTL)
+	check(60e9, 30e9, 3)
+	check(60e9, 30e9, 3) // The new reading is cached again.
 }
 
 func TestCorrectAPFSDiskUsageClampsPurgeableToZero(t *testing.T) {
@@ -1353,5 +1485,56 @@ func TestCollectTrashSizeSkipsBackoffWhenTrashChangesDuringScan(t *testing.T) {
 	gotSize, gotApprox = collectTrashSize()
 	if gotSize != 768 || gotApprox || scans != 2 {
 		t.Fatalf("after mid-scan mutation = (%d, %t), scans=%d; want (768, false), scans=2", gotSize, gotApprox, scans)
+	}
+}
+
+func TestExtractPlistUintRequiresAnchoredInteger(t *testing.T) {
+	raw := `<plist><dict>
+		<key>APFSContainerFree</key><string>N/A</string>
+		<key>Available</key><false/>
+		<key>BlockSize</key><integer>4096</integer>
+	</dict></plist>`
+	if got, err := extractPlistUint(raw, "APFSContainerFree", "Available"); err == nil {
+		t.Fatalf("extractPlistUint returned (%d, nil), want error when target keys are non-integer", got)
+	}
+
+	fallback := `<plist><dict>
+		<key>APFSContainerFree</key><string>N/A</string>
+		<key>BlockSize</key><integer>4096</integer>
+		<key>Available</key><integer>1234</integer>
+	</dict></plist>`
+	got, err := extractPlistUint(fallback, "APFSContainerFree", "Available")
+	if err != nil || got != 1234 {
+		t.Fatalf("extractPlistUint fallback = (%d, %v), want (1234, nil)", got, err)
+	}
+
+	malformed := `<plist><dict><key>APFSContainerFree</key><integer>oops</integer></dict></plist>`
+	if got, err := extractPlistUint(malformed, "APFSContainerFree"); err == nil {
+		t.Fatalf("extractPlistUint malformed = (%d, nil), want parse error", got)
+	}
+}
+
+func TestDiskIORatesFloorsSubsecondInterval(t *testing.T) {
+	c := NewCollector(ProcessWatchOptions{})
+	base := time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC)
+	c.diskIORates(base, map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: 0, WriteBytes: 0},
+	})
+
+	const oneMiB = 1 << 20
+	// 1ms gap must clamp to minNetworkSampleInterval (100ms), capping rate at 10 MiB/s.
+	got := c.diskIORates(base.Add(time.Millisecond), map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: oneMiB, WriteBytes: 2 * oneMiB},
+	})
+	if got.ReadRate != 10 || got.WriteRate != 20 {
+		t.Fatalf("subsecond rates = (read=%.2f, write=%.2f), want (10.00, 20.00) MiB/s", got.ReadRate, got.WriteRate)
+	}
+
+	// Non-positive elapsed time falls back to 1s.
+	fallback := c.diskIORates(base, map[string]disk.IOCountersStat{
+		"disk0": {ReadBytes: 3 * oneMiB, WriteBytes: 2 * oneMiB},
+	})
+	if fallback.ReadRate != 2 || fallback.WriteRate != 0 {
+		t.Fatalf("non-positive elapsed rates = (read=%.2f, write=%.2f), want (2.00, 0.00) MiB/s", fallback.ReadRate, fallback.WriteRate)
 	}
 }

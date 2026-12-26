@@ -323,10 +323,10 @@ class FiltersMatchTheGate(unittest.TestCase):
             for path in ("mole", "lib/core/file_ops.sh", "cmd/analyze/main.go", "tests/cli.bats",
                          ".github/workflows/release.yml", "scripts/release_workflow_gate.py"):
                 self.assertTrue(triggers(patterns, path), f"{workflow_file} skips {path}")
-            for path in ("SYNC.md", ".claude/references/product-sync.md", "CONTRIBUTORS.svg"):
+            for path in ("SYNC.md", "LICENSE", "CONTRIBUTORS.svg"):
                 self.assertFalse(triggers(patterns, path), f"{workflow_file} runs for {path}")
             # The guidance budget and source-ban gates in check.sh read these.
-            for path in ("AGENTS.md", ".claude/rules/clean.md", "README_CN.md"):
+            for path in ("AGENTS.md", ".claude/rules/clean.md", ".claude/references/product-sync.md", "README_CN.md"):
                 self.assertEqual(triggers(patterns, path), workflow == "Check", f"{workflow_file} and {path}")
 
 

@@ -711,6 +711,38 @@ func TestMoveToTrashViaFilesystemMovesWithoutOverwritingCollision(t *testing.T) 
 	}
 }
 
+func TestMoveToTrashViaFilesystemMovesLinkItself(t *testing.T) {
+	home, source := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	file := filepath.Join(source, "report")
+	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, target := range []string{"missing", file} {
+		name := filepath.Base(target) + ".link"
+		link := filepath.Join(source, name)
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if err := moveToTrashViaFilesystem(link); err != nil {
+			t.Fatalf("moving %s: %v", name, err)
+		}
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatalf("source %s still present, Lstat error = %v", name, err)
+		}
+		if got, err := os.Readlink(filepath.Join(home, ".Trash", name)); err != nil || got != target {
+			t.Fatalf("trashed link = %q, %v, want %q", got, err, target)
+		}
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != "keep" {
+		t.Fatalf("target changed: %q, %v", got, err)
+	}
+	if _, err := trashDirectoryForPath(filepath.Join(source, "missing")); err == nil {
+		t.Fatal("a missing source is not a dangling link")
+	}
+}
+
 func TestMoveToTrashViaFilesystemRejectsSymlinkedTrash(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
@@ -1069,5 +1101,41 @@ func TestAnalyzeDeleteRefusesHeadFoldersButNotTheirContents(t *testing.T) {
 		if isProtectedAnalyzeDeletePath(allowed) {
 			t.Errorf("content inside a head folder refused: %s", allowed)
 		}
+	}
+}
+
+func TestContainsProtectedRootFailsClosedWhenTargetUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores 0000 directory permissions")
+	}
+	base := t.TempDir()
+	container := filepath.Join(base, "container")
+	home := filepath.Join(container, "home")
+	library := filepath.Join(home, "Library")
+	mobileDocs := filepath.Join(library, "Mobile Documents")
+	sibling := filepath.Join(container, "sibling")
+	for _, dir := range []string{mobileDocs, sibling} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(library, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(library, 0o755) })
+
+	// Target itself inside an unreadable parent still fails closed.
+	if !containsProtectedRoot(mobileDocs, mobileDocs) {
+		t.Errorf("containsProtectedRoot(mobileDocs, mobileDocs) = false, want true when Library is unreadable")
+	}
+	// Readable ancestors remain protected, unrelated siblings and missing roots stay allowed.
+	if !containsProtectedRoot(container, mobileDocs) || !containsProtectedRoot(home, mobileDocs) {
+		t.Errorf("readable ancestor of unreadable protected root must stay protected")
+	}
+	if containsProtectedRoot(sibling, mobileDocs) {
+		t.Errorf("unrelated sibling must not be protected")
+	}
+	if containsProtectedRoot(container, filepath.Join(home, "absent", "state")) {
+		t.Errorf("missing root must not protect parent")
 	}
 }

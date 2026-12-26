@@ -147,8 +147,23 @@ clean_trash() {
                 glimwell_clean_selection_refuses_path "$item"; }; then
             continue
         fi
-        if safe_remove "$item" true; then
+        local rm_rc=0
+        safe_remove "$item" true || rm_rc=$?
+        if [[ $rm_rc -eq 0 ]]; then
             cleaned_count=$((cleaned_count + 1))
+        elif mole_rc_signal "$rm_rc" || {
+            mole_rc_timeout "$rm_rc" &&
+                [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+        }; then
+            [[ -t 1 ]] && stop_inline_spinner
+            local cancel_rc="$rm_rc"
+            if mole_rc_timeout "$rm_rc" && [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+            fi
+            _mole_record_clean_cancellation "$cancel_rc"
+            return "$cancel_rc"
         else
             skipped_count=$((skipped_count + 1))
         fi
@@ -3129,6 +3144,7 @@ clean_application_support_logs() {
     start_section_spinner "Scanning Application Support..."
     local total_size_bytes=0
     local total_size_partial=false
+    local app_support_cancel_rc=0
     local cleaned_count=0
     local found_any=false
     local size_timeout_seconds=0.4
@@ -3201,6 +3217,10 @@ clean_application_support_logs() {
         done
         [[ ${#non_empty_candidates[@]} -gt 0 ]] || continue
         if app_support_dir_in_use "$app_dir"; then
+            if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                break
+            fi
             debug_log "Application Support: kept $app_name caches, the app is running"
             continue
         fi
@@ -3212,7 +3232,11 @@ clean_application_support_logs() {
             if [[ -d "$candidate" ]]; then
                 # The app may have started while earlier candidates were sized.
                 if app_support_dir_in_use "$app_dir"; then
-                    debug_log "Application Support: kept $app_name caches, the app started"
+                    if [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] && mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                        app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                    else
+                        debug_log "Application Support: kept $app_name caches, the app started"
+                    fi
                     break
                 fi
                 # Quick count check - skip if too many items to avoid hanging
@@ -3232,7 +3256,21 @@ clean_application_support_logs() {
                         fi
                     else
                         # Remove entire candidate directory in one go
-                        safe_remove "$candidate" true > /dev/null 2>&1 || true
+                        local remove_rc=0
+                        safe_remove "$candidate" true > /dev/null 2>&1 || remove_rc=$?
+                        if mole_rc_signal "$remove_rc" || {
+                            mole_rc_timeout "$remove_rc" &&
+                                [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+                        }; then
+                            app_support_cancel_rc="$remove_rc"
+                            if mole_rc_timeout "$remove_rc" && [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                                app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                            fi
+                            break
+                        fi
+                        [[ $remove_rc -eq 0 ]] || continue
                     fi
                     found_any=true
                     cleaned_count=$((cleaned_count + 1))
@@ -3267,6 +3305,27 @@ clean_application_support_logs() {
                     if [[ "$DRY_RUN" == "true" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
                         mole_record_user_sink_dry_run_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
                     fi
+                    if [[ "$DRY_RUN" != "true" ]]; then
+                        local remove_rc=0
+                        if [[ "$item_size_known" == "true" ]]; then
+                            safe_remove "$item" true "$item_size_kb" > /dev/null 2>&1 || remove_rc=$?
+                        else
+                            safe_remove "$item" true > /dev/null 2>&1 || remove_rc=$?
+                        fi
+                        if mole_rc_signal "$remove_rc" || {
+                            mole_rc_timeout "$remove_rc" &&
+                                [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+                        }; then
+                            app_support_cancel_rc="$remove_rc"
+                            if mole_rc_timeout "$remove_rc" && [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                                app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                            fi
+                            break
+                        fi
+                        [[ $remove_rc -eq 0 ]] || continue
+                    fi
                     if [[ "$item_size_known" == "true" ]]; then
                         candidate_size_bytes=$((candidate_size_bytes + item_size_bytes))
                     fi
@@ -3285,14 +3344,10 @@ clean_application_support_logs() {
                             last_progress_update=$current_time
                         fi
                     fi
-                    if [[ "$DRY_RUN" != "true" ]]; then
-                        if [[ "$item_size_known" == "true" ]]; then
-                            safe_remove "$item" true "$item_size_kb" > /dev/null 2>&1 || true
-                        else
-                            safe_remove "$item" true > /dev/null 2>&1 || true
-                        fi
-                    fi
                 done < <(command find "$candidate" -mindepth 1 -maxdepth 1 -print0 2> /dev/null || true)
+                if [[ $app_support_cancel_rc -ne 0 ]]; then
+                    break
+                fi
                 if [[ "$item_found" == "true" ]]; then
                     total_size_bytes=$((total_size_bytes + candidate_size_bytes))
                     [[ "$candidate_size_partial" == "true" ]] && total_size_partial=true
@@ -3301,12 +3356,16 @@ clean_application_support_logs() {
                 fi
             fi
         done
+        if [[ $app_support_cancel_rc -ne 0 ]]; then
+            break
+        fi
     done
     # Group Containers logs (explicit allowlist).
     local known_group_containers=(
         "group.com.apple.contentdelivery"
     )
     for container in "${known_group_containers[@]}"; do
+        [[ $app_support_cancel_rc -eq 0 ]] || break
         local container_path="$HOME/Library/Group Containers/$container"
         local -a gc_candidates=("$container_path/Logs" "$container_path/Library/Logs")
         for candidate in "${gc_candidates[@]}"; do
@@ -3326,7 +3385,21 @@ clean_application_support_logs() {
                             mole_record_user_sink_dry_run_target "$candidate" 0 1 false || continue
                         fi
                     else
-                        safe_remove "$candidate" true > /dev/null 2>&1 || true
+                        local remove_rc=0
+                        safe_remove "$candidate" true > /dev/null 2>&1 || remove_rc=$?
+                        if mole_rc_signal "$remove_rc" || {
+                            mole_rc_timeout "$remove_rc" &&
+                                [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+                        }; then
+                            app_support_cancel_rc="$remove_rc"
+                            if mole_rc_timeout "$remove_rc" && [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                                app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                            fi
+                            break
+                        fi
+                        [[ $remove_rc -eq 0 ]] || continue
                     fi
                     found_any=true
                     cleaned_count=$((cleaned_count + 1))
@@ -3358,6 +3431,27 @@ clean_application_support_logs() {
                     if [[ "$DRY_RUN" == "true" ]] && declare -f record_dry_run_cleanup_target > /dev/null 2>&1; then
                         mole_record_user_sink_dry_run_target "$item" "$item_size_kb" 1 "$item_size_known" || continue
                     fi
+                    if [[ "$DRY_RUN" != "true" ]]; then
+                        local remove_rc=0
+                        if [[ "$item_size_known" == "true" ]]; then
+                            safe_remove "$item" true "$item_size_kb" > /dev/null 2>&1 || remove_rc=$?
+                        else
+                            safe_remove "$item" true > /dev/null 2>&1 || remove_rc=$?
+                        fi
+                        if mole_rc_signal "$remove_rc" || {
+                            mole_rc_timeout "$remove_rc" &&
+                                [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"
+                        }; then
+                            app_support_cancel_rc="$remove_rc"
+                            if mole_rc_timeout "$remove_rc" && [[ "${MOLE_CURRENT_COMMAND:-}" == "clean" ]] &&
+                                mole_rc_timeout_or_signal "${MOLE_CLEAN_CANCEL_STATUS:-0}"; then
+                                app_support_cancel_rc="$MOLE_CLEAN_CANCEL_STATUS"
+                            fi
+                            break
+                        fi
+                        [[ $remove_rc -eq 0 ]] || continue
+                    fi
                     if [[ "$item_size_known" == "true" ]]; then
                         candidate_size_bytes=$((candidate_size_bytes + item_size_bytes))
                     fi
@@ -3376,14 +3470,10 @@ clean_application_support_logs() {
                             last_progress_update=$current_time
                         fi
                     fi
-                    if [[ "$DRY_RUN" != "true" ]]; then
-                        if [[ "$item_size_known" == "true" ]]; then
-                            safe_remove "$item" true "$item_size_kb" > /dev/null 2>&1 || true
-                        else
-                            safe_remove "$item" true > /dev/null 2>&1 || true
-                        fi
-                    fi
                 done < <(command find "$candidate" -mindepth 1 -maxdepth 1 -print0 2> /dev/null || true)
+                if [[ $app_support_cancel_rc -ne 0 ]]; then
+                    break
+                fi
                 if [[ "$item_found" == "true" ]]; then
                     total_size_bytes=$((total_size_bytes + candidate_size_bytes))
                     [[ "$candidate_size_partial" == "true" ]] && total_size_partial=true
@@ -3400,6 +3490,10 @@ clean_application_support_logs() {
     # eval: restore shopt state captured by $(shopt -p)
     eval "$_ng_state"
     stop_section_spinner
+    if [[ $app_support_cancel_rc -ne 0 ]]; then
+        _mole_record_clean_cancellation "$app_support_cancel_rc"
+        return "$app_support_cancel_rc"
+    fi
     if [[ "$found_any" == "true" ]]; then
         local size_human
         size_human=$(bytes_to_human "$total_size_bytes")
@@ -3781,7 +3875,8 @@ mole_agent_recorded_repositories() {
         rest="${candidate#"$base"}"
         first="${rest%%/*}"
         [[ -n "$first" && "$first" != .* ]] || return 1
-        case "$(printf '%s' "$first" | LC_ALL=C tr '[:upper:]' '[:lower:]')" in
+        mole_ascii_lowercase first "$first"
+        case "$first" in
             library | desktop | documents | downloads) return 1 ;;
         esac
         for mount in "${mounts[@]+"${mounts[@]}"}"; do
@@ -3800,7 +3895,8 @@ mole_agent_recorded_repositories() {
     while IFS= read -r raw; do
         [[ $considered -lt 4000 ]] || break
         [[ "$raw" == "$base"* && "/$raw/" != *"/./"* && "/$raw/" != *"/../"* ]] || continue
-        path=$(printf '%s' "$raw" | tr -s '/')
+        path="$raw"
+        [[ "$raw" != *"//"* ]] || path=$(printf '%s' "$raw" | tr -s '/')
         path="${path%/}"
         # Cut at a worktree container below HOME only: HOME's own path may
         # hold one, as a checkout's test HOME does.

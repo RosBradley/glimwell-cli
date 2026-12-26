@@ -221,6 +221,25 @@ setup() {
 	[[ "$output" == *"__fish_mole_no_subcommand"* ]]
 }
 
+@test "completion prints each script without sourcing common.sh" {
+    local fake_root="$HOME/no-core-root" shell
+    mkdir -p "$fake_root/bin" "$fake_root/lib/core" "$fake_root/lib/glimwell"
+    cp "$PROJECT_ROOT/bin/completion.sh" "$fake_root/bin/"
+    cp "$PROJECT_ROOT/lib/core/commands.sh" "$fake_root/lib/core/"
+    # glimwell: commands.sh also loads Glimwell's own command list.
+    cp "$PROJECT_ROOT/lib/glimwell/commands.sh" "$fake_root/lib/glimwell/"
+    echo 'echo "common.sh was sourced"; exit 99' > "$fake_root/lib/core/common.sh"
+
+    for shell in bash zsh fish; do
+        run env MO_DEBUG=0 "$fake_root/bin/completion.sh" "$shell"
+        [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    done
+
+    # --debug still loads it: its notice names the session log.
+    run env MO_DEBUG=1 "$fake_root/bin/completion.sh" zsh
+    [ "$status" -eq 99 ]
+}
+
 @test "completion fish includes explicit unattended purge consent" {
     run "$PROJECT_ROOT/bin/completion.sh" fish
     [ "$status" -eq 0 ]
@@ -410,7 +429,7 @@ INNER
     [ "$status" -eq 0 ]
 }
 
-@test "zsh analyze completion suggests literal paths after the terminator" {
+@test "zsh completion offers options and literal paths on the first Tab" {
     run python3 "$PROJECT_ROOT/tests/zsh_completion_pty.py"
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
 }

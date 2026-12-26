@@ -52,6 +52,26 @@ func TestPowerRefreshPreservesReportedAndBatteryReadings(t *testing.T) {
 	}
 }
 
+func TestApplyFansKeepsProfilerSpeedWithoutSMCFans(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		count, rpm           int
+		wantCount, wantSpeed int
+	}{
+		{"SMC wins", 2, 2487, 2, 2487},
+		{"stopped fans", 2, 0, 2, 0},
+		{"no SMC fan data", 0, 0, 0, 1800},
+	} {
+		c := &Collector{readFans: func() (int, int) { return tc.count, tc.rpm }}
+		thermal := ThermalStatus{FanSpeed: 1800}
+		c.applyFans(&thermal)
+		if thermal.FanCount != tc.wantCount || thermal.FanSpeed != tc.wantSpeed {
+			t.Errorf("%s: got %d fans at %d RPM, want %d at %d",
+				tc.name, thermal.FanCount, thermal.FanSpeed, tc.wantCount, tc.wantSpeed)
+		}
+	}
+}
+
 func TestCollectFastAvoidsExternalCommands(t *testing.T) {
 	origRunCmd := runCmd
 	origCommandExists := commandExists
@@ -377,5 +397,56 @@ func TestFullCollectionPublishesIndependentEnrichment(t *testing.T) {
 				assertMetrics(snapshot, "normal", 4<<30)
 			}
 		})
+	}
+}
+
+func TestSensorJSONAfterUnavailableDesktopPower(t *testing.T) {
+	thermal := parseAppleSmartBatteryThermal(`"BatteryInstalled" = No`)
+	probes := 0
+	c := &Collector{
+		hasEnrichment:    true,
+		enrichment:       snapshotEnrichment{thermal: thermal},
+		readDesktopPower: func() float64 { probes++; return 0 },
+	}
+	for _, tc := range []struct {
+		readings []SensorReading
+		want     string
+	}{
+		{nil, "null"},
+		{[]SensorReading{}, "[]"},
+		{[]SensorReading{{Label: "Fan", Unit: "rpm", Value: 0}}, "zero"},
+	} {
+		c.enrichment.sensors = tc.readings
+		var snapshot MetricsSnapshot
+		c.applyEnrichment(&snapshot, false)
+		data, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire struct {
+			Sensors json.RawMessage `json:"sensors"`
+			Thermal struct {
+				SystemPower json.RawMessage `json:"system_power"`
+			} `json:"thermal"`
+		}
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if string(wire.Thermal.SystemPower) != "0" {
+			t.Fatalf("unavailable power without a registry fallback: %s", wire.Thermal.SystemPower)
+		}
+		if tc.want == "zero" {
+			var values []struct {
+				Value *float64 `json:"value"`
+			}
+			if err := json.Unmarshal(wire.Sensors, &values); err != nil || len(values) != 1 || values[0].Value == nil || *values[0].Value != 0 {
+				t.Fatalf("measured zero missing from %s: %v", wire.Sensors, err)
+			}
+		} else if string(wire.Sensors) != tc.want {
+			t.Fatalf("sensors = %s, want %s", wire.Sensors, tc.want)
+		}
+	}
+	if probes != 3 {
+		t.Fatalf("desktop power probes = %d, want 3", probes)
 	}
 }

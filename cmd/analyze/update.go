@@ -744,7 +744,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			m.totalSize = sumKnownEntrySizes(m.entries)
+			m.totalSize = overviewTotalSize(m.entries)
 			m.scanState = entryScanState(m.entries)
 			m.ensureVisibleOverviewSelection()
 
@@ -827,6 +827,10 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.deleteConfirm {
 		switch key {
 		case "enter":
+			// A resize can hide even the standalone prompt and its bundle hint.
+			if !m.deletePromptFits(m.deleteConfirmLines()) {
+				return m, nil
+			}
 			m.deleteConfirm = false
 			m.deleting = true
 			var deleteCount int64
@@ -861,6 +865,11 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if len(pathsToDelete) == 0 {
 				m.deleting = false
 				m.status = "Nothing to move to Trash"
+				if m.showLargeFiles {
+					m.clampLargeSelection()
+				} else {
+					m.clampEntrySelection()
+				}
 				return m, nil
 			}
 
@@ -879,6 +888,11 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.status = "Cancelled"
 			m.deleteConfirm = false
 			m.deleteTarget = nil
+			if m.showLargeFiles {
+				m.clampLargeSelection()
+			} else {
+				m.clampEntrySelection()
+			}
 			return m, nil
 		case "ctrl+c":
 			return m, tea.Quit
@@ -1278,6 +1292,7 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if target != nil {
 					m.deleteConfirm = true
 					m.deleteTarget = target
+					m.clampLargeSelection()
 				} else {
 					m.deleteConfirm = false
 					m.deleteTarget = nil
@@ -1292,6 +1307,7 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					Size:  selected.Size,
 					IsDir: false,
 				}
+				m.clampLargeSelection()
 			}
 		} else if !m.inOverviewMode() {
 			if len(m.multiSelected) > 0 {
@@ -1312,6 +1328,7 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if target != nil {
 					m.deleteConfirm = true
 					m.deleteTarget = target
+					m.clampEntrySelection()
 				} else {
 					m.deleteConfirm = false
 					m.deleteTarget = nil
@@ -1325,6 +1342,7 @@ func (m model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				m.deleteConfirm = true
 				m.deleteTarget = &selected
+				m.clampEntrySelection()
 			}
 		}
 	}
@@ -1490,7 +1508,7 @@ func (m model) goBack() (tea.Model, tea.Cmd) {
 		m.viewNeedsRefresh = false
 		m.ensureVisibleOverviewSelection()
 		if hasPendingOverviewEntries(m.entries) {
-			m.totalSize = sumKnownEntrySizes(m.entries)
+			m.totalSize = overviewTotalSize(m.entries)
 			m.scanState = entryScanState(m.entries)
 			cmd := m.scheduleOverviewScans()
 			if cmd == nil && m.overviewScanning {

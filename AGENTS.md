@@ -21,6 +21,13 @@ Layout: this file is always loaded and holds the cross-cutting contract. Area ru
 | `.claude/rules/readme.md` | README copies in every language |
 | `.claude/rules/skill-distribution.md` | Published `mole` skill: `skills/`, `plugins/mole`, marketplaces, Gemini extension, `llms.txt`, version bumps and the plugin copy |
 
+On-demand references under `.claude/references/`:
+- `.claude/references/product-sync.md` - cross-product sync workflow, `SYNC.md`, shared CLI contracts.
+- `.claude/references/product-direction.md` - full What Mole Should/Should Not Do list, 5-question Product Decision Filter, and real-user read-only probe rule for magnitude verdicts.
+- `.claude/references/verification-and-release.md` - `scripts/` audit-script catalog, `docs/incidents.md` / `risk_tier.py`, `$TERM` / `cancelled` CI / path-filtered CI / no-pipe rules, and published `V*` tag history rewrite mechanism.
+- `.claude/references/clean-details.md` - `mo clean` report-only review rows (JetBrains caches/legacy plugins, AI agent worktrees, Large-files prefetch queue, `/sbin/mount` snapshot guard, orphaned dev servers), orphan service/Office/Developer ID/LaunchAgent details, Flutter/Next.js repo grouping, and `is_path_whitelisted` glob/APFS case-folding rules.
+- `.claude/references/uninstall-details.md` - `mo uninstall` inventory filters (other macOS volumes, Foundation item-replacement NFC `loctable`, listable row format), `uninstall_resolve_display_name` / `mdls` order, `match_apps_by_name` multi-word/ambiguous/path/literal rules, and terminal-safe display sanitization (WhatsApp U+200E).
+
 The hotspot files named in the rule files are intentionally large. Do not start by splitting them. Keep edits narrow, preserve local safety boundaries, and run the listed tests when touching each area.
 
 ## Product synchronization
@@ -35,52 +42,18 @@ Mole is a macOS system cleanup and optimization tool with shell and Go component
 
 ## Product Direction
 
-Mole is a terminal-first macOS maintenance toolkit. Its core job is to help power users inspect reclaimable space, remove known-safe leftovers, uninstall apps safely, run bounded maintenance, and check health from a CLI, script, or compact TUI. It is not a general Mac control center, package manager, background monitor, or GUI feature mirror.
-
-### What Mole Should Do
-
-- Make cleanup and uninstall actions boring, reviewable, logged, protected by path/app rules, and dry-run capable.
-- Keep `clean`, `uninstall`, `purge`, and `installer` focused on reclaimable files, app leftovers, rebuildable caches, installer artifacts, and exact known cleanup targets.
-- Keep `analyze` as a disk explorer and ad hoc cleanup surface. Optimize first paint, navigation, sorting, filtering, and safe deletion before adding dashboard-style features.
-- Keep `status` as a compact read-only health dashboard plus stable JSON/NDJSON automation output. It may surface actionable signals, but should not become an iStat clone, alerting daemon, or configurable metrics workbench: extra rows, live alerts, and tuning controls need a common user action, not just an available metric.
-- Keep `optimize` focused on explicit, bounded maintenance tasks that can be explained before execution and tested without real authorization prompts.
-- Keep command UX dense and terminal-native: short labels, stable alignment, predictable shortcuts, one-screen summaries, then optional drill-down.
-- Keep routine per-item cleanup skips and timeouts out of the default summary. Do not add retry reminders or tuning variables there; retain diagnostics in logs and `--debug`, honest partial totals, and visible command-level failures. See `.claude/skills/weekly-audit/references/state-accounting-and-progress.md`.
-- Keep Mole Mac references as a cross-link or support path.
-
-### What Mole Should Not Do
-
-- Do not add broad system modification, privacy reset, package management, app bundle patching, or device-management features just because they are technically possible. Third-party app updates, including package-manager upgrade wrappers, stay outside the CLI; `mo update` updates Mole itself. Keep app upgrades out of `mo optimize` (maintainer decision 2026-10-25; rationale in `SYNC.md`).
-- Do not remove or rewrite third-party app bundle contents, signed resources, user documents, credentials, sessions, active databases, or active developer-tool state. The one named exception is `mo slim` removing Intel slices from apps the user owns (maintainer decision 2026-10-19); its scope and verification contract are in `.claude/rules/slim.md` and do not widen by analogy.
-- Do not add background agents, persistent monitoring, notifications, schedulers, menu bar behavior, or GUI-like state unless explicitly requested and justified as CLI scope.
-- Do not broaden leftover matching from exact app or bundle evidence into vendor-wide, TeamID-prefix, generic-name, or fallback wildcard deletion.
-- Do not add prompts, preferences, or output modes to solve every edge case. Prefer quieter defaults, preview/read-only guidance, or declining unsupported operations. A new flag, environment variable, or config key is the same weight as a new setting: it passes only when no single default is right for everyone, and the fix-by-default alternative has to be stated and rejected first. Reaching for a knob to close an issue is the default failure here, not an edge case.
-- Do not treat Mole Mac features as required CLI gaps. The CLI should stay narrower, scriptable, and safety-first when parity would add complexity or ambiguity.
-
-### Product Decision Filter
-
-Before accepting a new feature, answer these questions in the PR, issue, or review notes when the fit is not obvious:
-
-1. Does it clearly belong to clean, uninstall, analyze, optimize, status, purge, history, installer, slim, update, completion, touchid, or remove?
-2. Is it safe by default, previewable where destructive, testable without real auth, and explainable in one terminal screen?
-3. Can the user verify what will change before Mole changes it?
-4. Is the target data locally rebuildable, disposable, or backed by exact app/bundle evidence?
-5. Would this be better as Mole Mac UI, documentation, a warning, or an explicit "not supported" answer?
-
-If the answer is no or unclear, decline the feature, narrow it, or park it until the product value beats the added surface area.
-
-A magnitude answer needs a sample from real users, not the maintainer's disk. When keep-or-kill turns on how much space a target holds, how many users hit it, or what share of a directory it is, ship a read-only probe first: list, `du`, and `status` only, no writes and no sudo, seconds to run, output delimited so a reporter can paste it whole. A local measurement can be wrong by orders of magnitude in either direction, killing a target that is large on real machines or hiding one the maintainer's disk never had. Have the probe print structure, not only totals, because the design usually turns on the ratio: rebuildable versus authored, active versus stale, already covered versus not. Write the reversal threshold as a number before the sample arrives, then reconcile against it.
+Mole is a terminal-first macOS maintenance toolkit (`clean`, `uninstall`, `purge`, `installer`, `analyze`, `status`, `optimize`, `slim`, `history`, `update`, `completion`, `touchid`, `remove`). Hard boundaries: no third-party app upgrades (keep app upgrades out of `mo optimize`), no third-party app bundle patching except `mo slim` Intel-slice removal, no background agents/schedulers/menu bar daemons, no vendor-wide/TeamID-prefix leftover wildcards, and no new flags/env vars/config keys when a single default works. Read `.claude/references/product-direction.md` for the full scope list, 5-question decision filter, and real-user read-only probe rule before accepting new features or magnitude claims.
 
 ## Repository Map
 
-- `.claude/skills/` is the canonical home for project skills, which carry `metadata.internal: true` so `npx skills add` never installs them. Glimwell's one published skill, `glimwell`, lives in `skills/glimwell/` (macOS only; no `skills/mole` or `plugins/mole`), and `.claude/skills/glimwell` links to it. Channels and plugin copy step: top of `.claude/rules/skill-distribution.md`. `.agents/skills/` contains relative symlinks for Codex discovery; do not maintain copied skill bodies. `.claude/rules/` holds the path-scoped area rules listed above.
+- `.claude/skills/` is the canonical home for project skills, which carry `metadata.internal: true` so `npx skills add` never installs them. Glimwell's one published skill, `glimwell`, lives in `skills/glimwell/` (macOS only; no `skills/mole` or `plugins/mole`), and `.claude/skills/glimwell` links to it. Channels: top of `.claude/rules/skill-distribution.md`. `.agents/skills/` contains relative symlinks for Codex discovery; do not maintain copied skill bodies. `.claude/rules/` holds the path-scoped area rules listed above.
 - `.claude/agents/` contains focused Claude review profiles. They must read the current contract from this file and the rule files instead of copying a frozen version of the safety or portability rules.
 - `mole` - the CLI entrypoint. It is a **router only**: it parses args, renders the menu, and dispatches. Business logic does not belong here. Self-update lives in `lib/manage/update.sh` and self-removal in `lib/manage/remove.sh`. Its `VERSION=` line is read by `install.sh` with `sed` and its `SCRIPT_DIR=` line is rewritten by it; read `.claude/rules/install-update.md` before touching either.
 - `lib/core/` - shared shell safety, UI, file operations, operation logs, app protection logic, and centralized timeout constants (`timeouts.sh`).
 - `lib/core/app_protection_data.sh` - readonly bundle ID and pattern arrays consumed by `app_protection.sh`. Data only, no logic.
 - `cmd/analyze/` and `cmd/status/` - Go TUIs (see `.claude/rules/go-tuis.md`).
 - `tests/` - Bats suites, PTY drivers and fixtures (see `.claude/rules/tests.md`).
-- `scripts/` - check, test, build, and release helpers. `audit_bundle_drift.sh` backs the monthly bundle audit; `audit_function_duplication.py` gates same-body-different-name shell functions and runs inside `check.sh` (`--list` shows every group); `audit_destructive_sinks.py` enforces explicit safety annotations on raw recursive deletion commands; `audit_bats_assertions.py` rejects Bats assertions that cannot fail; `audit_timeout_status.py` keeps every comparison against the timeout status 124 inside `lib/core/timeout.sh`; `audit_skill_commands.py` checks every `glimwell` command and flag in `skills/glimwell` against this branch; `check_source_bans.py` fails the patterns the rules ban (`plutil -p`, running the `/usr/bin/git` shim, localized README code lines); `check_guidance_budget.py` caps `AGENTS.md` and rule sizes and checks rule `paths:` and `.agents/skills` links; per-PR perf is covered by `tests/core_performance.bats`.
+- `scripts/` - check, test, build, and release helpers (full audit-script catalog in `.claude/references/verification-and-release.md`; per-PR perf in `tests/core_performance.bats`).
 - `docs/SECURITY_DESIGN.md` - design doc for the path validation / app protection / # SAFE annotation contract.
 - `SECURITY_AUDIT.md` - security review notes.
 
@@ -137,18 +110,13 @@ Public docs and examples should prefer the installed `mo` command. Use `./mole` 
 - `lib/core/sudo.sh` changes: run `MOLE_TEST_NO_AUTH=1 bats tests/manage_sudo.bats`.
 - Go changes: run `go test ./...`.
 - Area changes: run the test command listed for that hotspot in its `.claude/rules/` file; do not guess a narrower verifier.
-- **Incidents are the eval; risk follows paths.** A fix for anything a user or a published release met adds its `docs/incidents.md` row in the same commit, naming the earliest layer that should have caught it and the Bats, Go or Python test or gate that catches it now; `scripts/audit_incidents.py` (in `check.sh` and the Security Checks job) fails a row whose commits, layer or catcher do not hold, and the weekly audit rescores its prompts against the table. The verification a change needs follows the paths it touches, not who wrote it: `scripts/risk_tier.py`, printed by `check.sh`, names the extra gates for release, CI, install and update, deletion and privileged paths (pass your own files when the worktree holds other work).
-- **Read the suite's own summary line, never a count you invent.** `scripts/test.sh` splits timing-sensitive files into sequential Bats runs whose TAP output differs from the main parallel batch. Counting one output prefix therefore undercounts a complete suite. The judges are the test runner's summary and captured exit status; reconcile any derived count against them before reporting it.
-- **Run the suite with `$TERM` set.** A backgrounded `./scripts/test.sh` inherits no TTY, `tput` fails, and the bats validator dies on a broken pipe partway through, leaving a truncated log and a nonzero exit that looks like a red suite. `TERM=xterm-256color MOLE_TEST_NO_AUTH=1 ./scripts/test.sh` runs to completion. Classify that one as setup, not as a product failure.
-- **A `cancelled` CI run is not a passing one.** Every per-commit workflow except Secrets sets `cancel-in-progress: true` on `${{ github.workflow }}-${{ github.ref }}` (`release.yml` and Secrets set no `concurrency`), so a later push or merge on `main` cancels the checks still running for the previous commit. Land a fix and then merge a queued PR and the fix commit's own `Check` and `Validation` end up `cancelled`, which `gh run list` reports without any red. Verify against the sha that currently contains the change, and read `--json status,conclusion` rather than colors.
-- **CI runs only for changes it can judge** (maintainer 2026-11-01). A push or PR that changes only documentation, agent guidance, images or other files no check, test or build reads runs none of Check, Validation, CodeQL and Nix (the Secrets gitleaks scan still runs on every change); a non-code file that a gate does read stays in scope for exactly the workflow that reads it, and new workflows follow the same rule. The list of those files and the release gate that relies on them are in `.claude/rules/tests.md`.
-- Never pipe a test, check, or CI run into `tail` or `head`. The pipeline reports the pager's exit code, so a red run reads green. Let it print in full, or capture to a file and check the status separately.
+- Incidents and verification: a fix for anything a user or published release met adds its `docs/incidents.md` row in the same commit (`scripts/audit_incidents.py`); path-based risk tiers (`scripts/risk_tier.py`), Bats summary / `$TERM=xterm-256color`, `cancelled` CI runs, path-filtered CI, and never piping runs into `tail`/`head` live in `.claude/references/verification-and-release.md`.
 
 `make check`, `make format`, `make test`, `make test-go`, and `make verify` are wrappers around the scripts above. `make verify` intentionally runs `check` plus Go tests only; use the full Bats suite before risky cleanup, uninstall, or release work.
 
 ## Release
 
-**Never rewrite history that a published `V*` tag can reach, in any editor or agent.** Every descendant commit gets a new SHA, tags follow the rebuilt commits, and GitHub writes the tag's commit SHA into `archive/refs/tags/<TAG>.tar.gz` as a pax global header, so the tarball's checksum changes while every file stays byte for byte identical. Anything that pinned a hash derived from that tarball is then silently wrong, starting with the `homebrew-core` formula. Before any `filter-branch`, `filter-repo` or history-rewriting rebase, list the published tags the rewritten range reaches and treat every downstream checksum derived from them as invalidated; if that list is not empty, do not rewrite. Strip AI co-author trailers when merging a pull request, never retroactively. The V1.54.0 incident (#1591) and live-release recovery are in `.claude/skills/release-flow/SKILL.md` under Release-only pitfalls.
+**Never rewrite history that a published `V*` tag can reach, in any editor or agent** (changes GitHub release tarball checksums and breaks `homebrew-core`; strip AI co-author trailers on merge, never retroactively; full mechanism in `.claude/references/verification-and-release.md`).
 
 Anything here that resolves a release from tags accepts only plain `V<x.y.z>`, because the Windows and Linux CLIs publish `V<x.y.z>-windows` and `V<x.y.z>-linux` releases in this repository with `make_latest: false` (rule and lock in `.claude/rules/install-update.md`).
 

@@ -249,6 +249,24 @@ EOF
 	[ "$status" -eq 0 ]
 }
 
+@test "reading an install receipt starts no tr or basename for each file it lists" {
+    touch "$HOME/com.example.foo.bom"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+_mole_uninstall_materialize_find0() { printf '%s\0' "$HOME/com.example.foo.bom" > "$1"; }
+run_with_timeout() { printf '%s\n' ./Applications/Foo.app/Contents/Info.plist ./Library//LaunchAgents/com.example.foo.plist; }
+tr() { echo "tr $*" >&2; command tr "$@"; }
+basename() { echo "basename $*" >&2; command basename "$@"; }
+find_app_receipt_files com.example.foo
+EOF
+
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    # Only the path with a repeated slash needs tr.
+    [[ "$output" == "tr -s /" ]] || { echo "$output"; return 1; }
+}
+
 @test "uninstall teardown logs each launchd, login item and Dock change it made" {
 	mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Preferences"
 	touch "$HOME/Library/LaunchAgents/com.example.foo.plist"
@@ -298,6 +316,48 @@ EOF
 	[[ "$output" == *"[uninstall] REMOVED gui/$(id -u)/com.example.foo.LoginHelper (launchctl bootout)"* ]] || return 1
 	[[ "$output" == *"[uninstall] REMOVED Gone (login item)"* ]] || return 1
 	[[ "$output" == *"[uninstall] REMOVED /Applications/Gone.app (dock entry)"* ]] || return 1
+}
+
+@test "dock cleanup matches whole paths and keeps tiles of surviving copies" {
+	mkdir -p "$HOME/Library/Preferences" "$HOME/Applications/Notes.app" "$HOME/Applications/Twin.app"
+	local dock="$HOME/Library/Preferences/com.apple.dock.plist"
+	rm -f "$dock"
+	local home_url="file://${HOME// /%20}"
+	/usr/libexec/PlistBuddy -c "Add :persistent-apps array" "$dock" > /dev/null
+	local index=0 tile
+	for tile in \
+		"com.example.webapp $home_url/Applications/Notes.app/" \
+		"com.example.twin $home_url/Applications/Twin.app/" \
+		"com.example.notes file:///Applications/Notes.app/" \
+		"com.example.twin file:///Applications/Twin.app/" \
+		"com.example.cn file:///Applications/%E7%AC%94%E8%AE%B0%20%5Bbeta%5D.app/" \
+		"com.example.moved file:///Applications/Old%20Name.app/"; do
+		/usr/libexec/PlistBuddy -c "Add :persistent-apps:$index:tile-type string file-tile" \
+			-c "Add :persistent-apps:$index:tile-data:bundle-identifier string ${tile%% *}" \
+			-c "Add :persistent-apps:$index:tile-data:file-data:_CFURLString string ${tile#* }" \
+			"$dock" > /dev/null
+		index=$((index + 1))
+	done
+
+	run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+killall() { :; }
+remove_apps_from_dock "/Applications/Notes.app|com.example.notes" "/Applications/Twin.app|com.example.twin" \
+	"/Applications/笔记 [beta].app|unknown" "/Applications/New Name.app|com.example.moved"
+/usr/bin/plutil -p "$HOME/Library/Preferences/com.apple.dock.plist" | grep '"_CFURLString"'
+EOF
+
+	[ "$status" -eq 0 ] || {
+		echo "$output"
+		return 1
+	}
+	[ "${#lines[@]}" -eq 2 ] || {
+		echo "$output"
+		return 1
+	}
+	[[ "${lines[0]}" == *"$home_url/Applications/Notes.app/"* ]] || return 1
+	[[ "${lines[1]}" == *"$home_url/Applications/Twin.app/"* ]] || return 1
 }
 
 @test "launch plist unload validates path and uses timeout" {
@@ -2168,10 +2228,16 @@ SH
     run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc << 'EOF'
 set -euo pipefail
 source "$PROJECT_ROOT/lib/core/common.sh"
+# ~/Library holds hundreds of vendor folders: none may cost a `tr` process.
+_mole_uninstall_lower() {
+    [[ "$1" != Citro* ]] || echo "tr started for $1" >&2
+    printf '%s' "$1" | /usr/bin/tr '[:upper:]' '[:lower:]'
+}
 find_vendor_nested_app_paths "com.citrolabs.ego.lite" "ego lite" "$HOME/Library/Application Support"
 EOF
 
     [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" != *"tr started for"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"$HOME/Library/Application Support/Citro Labs/ego lite"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"$HOME/Library/Application Support/Citro-Labs/ego-lite"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"Other Tool"* ]] || { echo "$output"; return 1; }
@@ -2193,4 +2259,63 @@ EOF
     [[ "$output" == *"$HOME/Library/Caches/Acme/Acme Writer"* ]] || { echo "$output"; return 1; }
     [[ "$output" == *"$HOME/Library/Caches/Writer/Studio"* ]] || { echo "$output"; return 1; }
     [[ "$output" != *"/Acme/Studio"* ]] || { echo "$output"; return 1; }
+}
+
+@test "should_protect_path protects Siri caches and expanded password managers" {
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+
+should_protect_path "$HOME/Library/Caches/com.apple.siri.flowtools" || exit 11
+should_protect_path "$HOME/Library/Caches/com.apple.siri.flowtools/sub" || exit 12
+should_protect_data "pw.buttercup.desktop" || exit 13
+should_protect_data "in.sinew.Enpass-Desktop" || exit 14
+should_protect_data "com.strongboxsafe.Strongbox" || exit 15
+should_protect_data "ch.protonmail.pass.mac" || exit 16
+EOF
+    [ "$status" -eq 0 ] || { echo "status $status: $output"; return 1; }
+}
+
+@test "find_app_files matches ByHost preferences by exact owner instead of bundle id prefix" {
+    mkdir -p "$HOME/Library/Preferences/ByHost"
+    touch "$HOME/Library/Preferences/ByHost/com.x.app.12345678-1234-1234-1234-1234567890AB.plist"
+    touch "$HOME/Library/Preferences/ByHost/com.x.app.001122334455.plist"
+    touch "$HOME/Library/Preferences/ByHost/com.x.app.ce.12345678-1234-1234-1234-1234567890AB.plist"
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+find_app_files "com.x.app" "AppX"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"com.x.app.12345678-1234-1234-1234-1234567890AB.plist"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"com.x.app.001122334455.plist"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"com.x.app.ce.12345678-1234-1234-1234-1234567890AB.plist"* ]] || { echo "$output"; return 1; }
+}
+
+@test "dock cleanup continues past entries without tile-type, normalizes Data volume URLs, and syncs cfprefsd" {
+    mkdir -p "$HOME/Library/Preferences"
+    local dock="$HOME/Library/Preferences/com.apple.dock.plist"
+    rm -f "$dock"
+    /usr/libexec/PlistBuddy -c "Add :persistent-apps array" "$dock" > /dev/null
+    /usr/libexec/PlistBuddy -c "Add :persistent-apps:0 dict" \
+        -c "Add :persistent-apps:0:GUID integer 1" \
+        "$dock" > /dev/null
+    /usr/libexec/PlistBuddy -c "Add :persistent-apps:1:tile-type string file-tile" \
+        -c "Add :persistent-apps:1:tile-data:bundle-identifier string company.thebrowser.Browser" \
+        -c "Add :persistent-apps:1:tile-data:file-data:_CFURLString string file:///System/Volumes/Data/Applications/Arc.app" \
+        "$dock" > /dev/null
+
+    run env HOME="$HOME" PROJECT_ROOT="$PROJECT_ROOT" /bin/bash --noprofile --norc <<'EOF'
+set -euo pipefail
+source "$PROJECT_ROOT/lib/core/common.sh"
+_mole_dock_sync_cfprefsd() { echo "SYNCED:$1"; }
+killall() { echo "KILLED:$*"; }
+remove_apps_from_dock "/Applications/Arc.app|company.thebrowser.Browser"
+/usr/bin/plutil -p "$HOME/Library/Preferences/com.apple.dock.plist"
+EOF
+    [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+    [[ "$output" == *"SYNCED:$HOME/Library/Preferences/com.apple.dock.plist"* ]] || { echo "$output"; return 1; }
+    [[ "$output" == *"KILLED:Dock"* ]] || { echo "$output"; return 1; }
+    [[ "$output" != *"Arc.app"* ]] || { echo "$output"; return 1; }
 }

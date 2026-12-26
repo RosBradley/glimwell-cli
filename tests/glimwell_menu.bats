@@ -522,7 +522,8 @@ interactive_main_menu < <(printf "xq\n")
 	[ "$status" -eq 0 ] || return 1
 	# Only Glimwell's names: an official Mole keeps its own completion.
 	[[ "$output" == *$'#compdef glimwell gw\n'* ]] || return 1
-	[[ "$output" == *$'\ncompdef _mole glimwell gw' ]] || return 1
+	[[ "$output" == *$'\n    compdef _mole glimwell gw\nfi' ]] || return 1
+	[[ "$output" != *"compdef _mole mole mo"* ]] || return 1
 	run "$PROJECT_ROOT/bin/completion.sh" bash
 	[[ "$output" == *$'\ncomplete -F _mole_completions glimwell gw' ]] || return 1
 
