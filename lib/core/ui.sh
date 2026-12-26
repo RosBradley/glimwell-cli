@@ -41,7 +41,8 @@ show_cursor() { [[ -t 1 ]] && printf '\033[?25h' >&2 || true; }
 mole_report_program_status() {
     [[ -t 2 ]] || return 0
     local kind="${2:-}"
-    printf '\033]7501;state=%s:app=mole%s\033\134' "$1" "${kind:+:kind=$kind}" >&2 || true
+    # glimwell: the terminal is told the program is Glimwell, not Mole.
+    printf '\033]7501;state=%s:app=glimwell%s\033\134' "$1" "${kind:+:kind=$kind}" >&2 || true
 }
 
 # Terminal columns a string takes, the width charmbracelet/x/ansi StringWidth

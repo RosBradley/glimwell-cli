@@ -24,7 +24,7 @@ def states(output):
     found = []
     for report in REPORT.findall(output):
         fields = dict(pair.split('=', 1) for pair in report.decode('ascii').split(':'))
-        assert fields.get('app') == 'mole', fields
+        assert fields.get('app') == 'glimwell', fields  # glimwell: its own name
         found.append(fields['state'])
     return found
 

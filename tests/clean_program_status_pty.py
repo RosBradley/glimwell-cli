@@ -102,7 +102,7 @@ def check(name, states, *, keys=b'', args=(), outcome=0, code=0,
     actual = []
     for report in reports:
         fields = dict(pair.split('=', 1) for pair in report.decode('ascii').split(':'))
-        assert fields.get('app') == 'mole', (name, fields)
+        assert fields.get('app') == 'glimwell', (name, fields)  # glimwell: its own name
         state = fields['state']
         if 'kind' in fields:
             state += '/' + fields['kind']
