@@ -2,7 +2,7 @@ name: Glimwell release retry
 
 # Glimwell: when GitHub has no Apple-silicon Mac free, the release job waits
 # 15 minutes, is cancelled without running a single step, and the run counts
-# as failed. This starts that run again, up to six tries in all. A release
+# as failed. This starts that run again, up to 20 tries in all. A release
 # that ran and failed (a test, the build) is left alone, and so is one you
 # cancelled, which ends as cancelled rather than failed.
 #
@@ -25,15 +25,16 @@ jobs:
     if: >-
       github.repository == 'RosBradley/glimwell-cli' &&
       github.event.workflow_run.conclusion == 'failure' &&
-      github.event.workflow_run.run_attempt < 6 &&
+      github.event.workflow_run.run_attempt < 20 &&
       github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'
     runs-on: ubuntu-latest
-    # Five more tries of up to about 16 minutes each.
-    timeout-minutes: 100
+    # Nineteen more tries of up to about 16 minutes each, inside GitHub's
+    # six-hour limit for one job.
+    timeout-minutes: 330
     permissions:
       actions: write
     steps:
-      - name: Start the release again until a Mac takes it, six tries in all
+      - name: Start the release again until a Mac takes it, 20 tries in all
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -50,7 +51,7 @@ jobs:
               echo "Try $attempt ran $steps steps and failed on its own, so it isn't started again."
               exit 0
             fi
-            if [ "$attempt" -ge 6 ]; then
+            if [ "$attempt" -ge 20 ]; then
               echo "No Mac took any of $attempt tries. Start the release again later with: gh run rerun $RUN_ID -R $REPO"
               exit 1
             fi

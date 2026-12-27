@@ -293,7 +293,7 @@ It checks that you're on `glimwell` with everything committed and pushed, shows 
 4. records that GitHub built them (an attestation anyone can check with `gh attestation verify`);
 5. publishes the release, with notes listing the changes since the last one.
 
-If a step fails, nothing is published: fix it, push, and run the script again. GitHub sometimes has no Apple-silicon Mac free: the job then waits 15 minutes and is cancelled before any step runs. `.github/workflows/glimwell-release-retry.yml` notices that and starts the release again by itself, up to six tries; a release that ran and failed, or that you cancelled, isn't started again. A commit whose tag never became a release can be tagged again after removing the tag; the script says how.
+If a step fails, nothing is published: fix it, push, and run the script again. GitHub sometimes has no Apple-silicon Mac free: the job then waits 15 minutes and is cancelled before any step runs. `.github/workflows/glimwell-release-retry.yml` notices that and starts the release again by itself, up to 20 tries (about five hours); a release that ran and failed, or that you cancelled, isn't started again. A commit whose tag never became a release can be tagged again after removing the tag; the script says how.
 
 You can add it to the menu under My commands, as `bash ~/Developer/glimwell-cli/scripts/glimwell-release.sh`.
 
