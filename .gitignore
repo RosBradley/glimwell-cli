@@ -79,6 +79,8 @@ bin/glimwell-models-go
 bin/glimwell-view-go
 # Glimwell: names the release in a download from the installer
 .glimwell-release
+# Glimwell: Python's compiled copies of the test drivers
+__pycache__/
 bin/analyze-darwin-*
 bin/status-darwin-*
 
